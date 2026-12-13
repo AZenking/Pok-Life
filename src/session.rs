@@ -30,6 +30,12 @@ impl Session {
         let (world, recovered) = store.load()?;
         let settings = store.settings()?;
         let (mut content, warnings) = Content::with_packs(&store.root.join("packs"));
+        #[cfg(all(windows, not(test)))]
+        let warnings = {
+            let mut warnings = warnings;
+            warnings.extend(content.load_hd(&crate::native::asset_root()?.join("hd")));
+            warnings
+        };
         content.utc_offset = crate::clock::local_offset();
         let (themes, theme_warnings) = Themes::with_user(&store.root.join("themes"));
         let notice = if recovered {
@@ -70,24 +76,21 @@ impl Session {
                 .map(str::to_owned)
                 .collect();
         }
+        // Only first-stage, adoptable species; evolved forms are reached by growing up.
         self.content
-            .species
-            .keys()
-            .filter(|id| match id.as_str() {
-                "bloom" => false,
-                key if self
-                    .content
-                    .items
-                    .values()
-                    .any(|item| item.stone.as_ref().is_some_and(|e| e.into == key)) =>
-                {
-                    false
-                }
-                EEVEE => eevee_ready,
-                key if self.content.species[key].sprite.starts_with("companion_") => false,
-                _ => true,
+            .dex_order()
+            .into_iter()
+            .filter(|(id, species)| {
+                species.adoptable
+                    && !self.content.is_evolved_form(id)
+                    && !species.sprite.starts_with("companion_")
+                    && match id.as_str() {
+                        EEVEE => eevee_ready,
+                        DITTO => true,
+                        _ => true,
+                    }
             })
-            .cloned()
+            .map(|(id, _)| id.clone())
             .collect()
     }
 

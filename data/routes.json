@@ -17,6 +17,11 @@
         "note": "meadow_flower",
         "reward": "seed",
         "species": "sprout"
+      },
+      {
+        "note": "meadow_pidgey",
+        "reward": "seed",
+        "species": "pidgey"
       }
     ],
     "rain": [
@@ -42,6 +47,11 @@
       {
         "note": "creek_pool",
         "reward": "river_glass"
+      },
+      {
+        "note": "creek_poliwag",
+        "reward": "river_glass",
+        "species": "poliwag"
       }
     ],
     "rain": [
@@ -70,6 +80,16 @@
         "note": "woodland_b",
         "reward": "seed",
         "species": "sprout"
+      },
+      {
+        "note": "woodland_caterpie",
+        "reward": "berry",
+        "species": "caterpie"
+      },
+      {
+        "note": "woodland_oddish",
+        "reward": "leaf_stone",
+        "species": "oddish"
       }
     ],
     "rain": [
@@ -98,6 +118,16 @@
         "note": "lake_b",
         "reward": "river_glass",
         "species": "eevee"
+      },
+      {
+        "note": "lake_psyduck",
+        "reward": "river_glass",
+        "species": "psyduck"
+      },
+      {
+        "note": "lake_magikarp",
+        "reward": "water_stone",
+        "species": "magikarp"
       }
     ],
     "rain": [
@@ -125,6 +155,16 @@
       {
         "note": "coast_b",
         "reward": "shell"
+      },
+      {
+        "note": "coast_staryu",
+        "reward": "water_stone",
+        "species": "staryu"
+      },
+      {
+        "note": "coast_krabby",
+        "reward": "shell",
+        "species": "krabby"
       }
     ],
     "rain": [
@@ -152,12 +192,27 @@
       {
         "note": "cave_b",
         "reward": "thunder_stone"
+      },
+      {
+        "note": "cave_clefairy",
+        "reward": "moon_stone",
+        "species": "clefairy"
+      },
+      {
+        "note": "cave_zubat",
+        "reward": "moon_stone",
+        "species": "zubat"
       }
     ],
     "rain": [
       {
         "note": "cave_rain",
         "reward": "fire_stone"
+      },
+      {
+        "note": "cave_geodude",
+        "reward": "thunder_stone",
+        "species": "geodude"
       }
     ],
     "home": "cave_home",
@@ -180,6 +235,16 @@
         "note": "forest_b",
         "reward": "fern_leaf",
         "species": "eevee"
+      },
+      {
+        "note": "forest_pikachu",
+        "reward": "thunder_stone",
+        "species": "pikachu"
+      },
+      {
+        "note": "forest_bulbasaur",
+        "reward": "leaf_stone",
+        "species": "bulbasaur"
       }
     ],
     "rain": [
@@ -207,6 +272,11 @@
       {
         "note": "ruins_b",
         "reward": "rubbing"
+      },
+      {
+        "note": "ruins_abra",
+        "reward": "moon_stone",
+        "species": "abra"
       }
     ],
     "rain": [
@@ -235,6 +305,11 @@
         "note": "market_b",
         "reward": "market_stamp",
         "species": "eevee"
+      },
+      {
+        "note": "market_meowth",
+        "reward": "market_stamp",
+        "species": "meowth"
       }
     ],
     "rain": [

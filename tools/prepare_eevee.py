@@ -32,11 +32,30 @@ def animation_node(nodes, name):
     raise ValueError(f"Missing or circular animation reference: {name}")
 
 
-def export_clip(path, sheet, offsets, w, h, ticks):
+def pack_runs(pixels):
+    """PLF3 runs: u16 count, top bit set for literal BGRA pixels, clear for transparent ones."""
+    out = bytearray()
+    n = len(pixels) // 4
+    i = 0
+    while i < n:
+        clear = pixels[i*4+3] == 0
+        j = i
+        while j < n and j - i < 0x7fff and (pixels[j*4+3] == 0) == clear:
+            j += 1
+        if clear:
+            out += struct.pack("<H", j - i)
+        else:
+            out += struct.pack("<H", 0x8000 | (j - i))
+            out += pixels[i*4:j*4]
+        i = j
+    return bytes(out)
+
+
+def export_clip(path, sheet, offsets, w, h, ticks, packed=False):
     rows = sheet.height // h
     if rows not in (1, 8):
         raise ValueError(f"{path.name}: expected one or eight directions")
-    data = bytearray(struct.pack("<4sIIII", b"PLF2", w, h, len(ticks), rows))
+    data = bytearray(struct.pack("<4sIIII", b"PLF3" if packed else b"PLF2", w, h, len(ticks), rows))
     for row in range(rows):
         for index, duration in enumerate(ticks):
             x, y = index*w, row*h
@@ -52,7 +71,12 @@ def export_clip(path, sheet, offsets, w, h, ticks):
             # Use its X and the bottom of the visible body for the floor anchor.
             data.extend(struct.pack("<III", max(1, (duration * 1000 + 30) // 60),
                                     center[0][0], body[3]))
-            data.extend(bgra(frame))
+            if packed:
+                runs = pack_runs(bgra(frame))
+                data.extend(struct.pack("<I", len(runs)))
+                data.extend(runs)
+            else:
+                data.extend(bgra(frame))
     temporary = path.with_suffix(".tmp")
     temporary.write_bytes(data)
     temporary.replace(path)

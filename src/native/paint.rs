@@ -274,6 +274,74 @@ impl Paint {
         let Some((l, t, r, b)) = pic.bounds() else {
             return;
         };
+        if pic.width.max(pic.height) > 56 {
+            let factor = (max_w as f32 / (r - l) as f32)
+                .min(max_h as f32 / (b - t) as f32)
+                .min(2.);
+            let w = ((r - l) as f32 * factor).round().max(1.) as i32;
+            let h = ((b - t) as f32 * factor).round().max(1.) as i32;
+            let left = cx - w / 2;
+            if let Some(color) = shadow {
+                self.ellipse(rect(left + 2, base - 4, (w - 4).max(1), 8), color);
+            }
+            // One premultiplied blit instead of thousands of single pixel GDI fills.
+            let dc = CreateCompatibleDC(self.dc);
+            if dc.is_null() {
+                return;
+            }
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = pic.width;
+            info.bmiHeader.biHeight = -pic.height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(
+                dc,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            if !bitmap.is_null() {
+                let bytes = std::slice::from_raw_parts_mut(
+                    bits.cast::<u8>(),
+                    (pic.width * pic.height * 4) as usize,
+                );
+                bytes.copy_from_slice(&pic.pixels);
+                if let Some(rgb) = tint {
+                    for px in bytes.chunks_exact_mut(4) {
+                        for (channel, component) in rgb.to_le_bytes()[..3].iter().enumerate() {
+                            px[channel] = (u32::from(*component) * u32::from(px[3]) / 255) as u8;
+                        }
+                    }
+                }
+                let old = SelectObject(dc, bitmap);
+                GdiAlphaBlend(
+                    self.dc,
+                    left,
+                    base - h,
+                    w,
+                    h,
+                    dc,
+                    l,
+                    t,
+                    r - l,
+                    b - t,
+                    BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    },
+                );
+                SelectObject(dc, old);
+                DeleteObject(bitmap);
+            }
+            DeleteDC(dc);
+            return;
+        }
         let limit = if max_h >= 130 && pic.width <= 16 {
             11
         } else {

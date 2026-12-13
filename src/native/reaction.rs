@@ -36,11 +36,24 @@ impl Scrub {
             }
         }
     }
-    pub(super) fn decorate(&self, frame: &mut crate::sprite::Frame, scale: i32, tick: u8) {
+    pub(super) fn decorate(
+        &self,
+        frame: &mut crate::sprite::Frame,
+        scale: i32,
+        tick: u8,
+        unit: i32,
+    ) {
         let (cx, foot) = frame.anchor;
-        let half = (frame.width - 32) / 2;
+        let half = (frame.width / unit - 32) / 2;
+        let mut block = |x: i32, y: i32, color: u32| {
+            for dx in 0..unit {
+                for dy in 0..unit {
+                    mark(frame, cx + x * unit + dx, foot + y * unit + dy, color);
+                }
+            }
+        };
         for (index, side) in [-1, 1].into_iter().enumerate() {
-            let center = cx + side * (half - 2).max(3);
+            let center = side * (half - 2).max(3);
             if tick >= 18 {
                 let x = center + (self.dried / (4 * scale as u32)) as i32 * -side;
                 for row in 0..6 {
@@ -50,12 +63,12 @@ impl Scrub {
                         } else {
                             0xfff1cb
                         };
-                        mark(frame, x + col, foot - 12 + row, color);
+                        block(x + col, row - 12, color);
                     }
                 }
             } else if self.rinse.is_none() && self.washed[index] < 18 * scale as u32 {
                 for (dx, dy) in [(0, 0), (-1, 0), (0, 1), (2, -2)] {
-                    mark(frame, center + dx, foot - 10 + dy, 0x926643);
+                    block(center + dx, dy - 10, 0x926643);
                 }
             }
         }
@@ -222,7 +235,7 @@ impl App {
                     x = x.clamp(animal.home - range, animal.home + range);
                 }
                 let goal = constrain((x, mid.1), area);
-                animal.foot = explore::towards(animal.foot, goal, 10.);
+                animal.foot = explore::towards(animal.foot, goal, 5.);
                 animal.direction = if left { 2 } else { 6 };
             }
         }

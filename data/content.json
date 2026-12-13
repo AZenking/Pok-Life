@@ -1,6 +1,6 @@
 {
   "species": {
-    "eevee": {"name":"伊布","source":"SpriteCollab 0133 / CHUNSOFT (local asset pack)","sprite":"eevee","activity":55,"sociability":60,"appetite":50},
+    "eevee": {"dex":133,"name":"伊布","source":"SpriteCollab 0133 / CHUNSOFT (local asset pack)","sprite":"eevee","activity":55,"sociability":60,"appetite":50},
     "sprout": {"name":"露芽","source":"PokéLife original pixel art","sprite":"original_sprout","activity":40,"sociability":70,"appetite":45,"evolution":{"into":"bloom","experience":24,"bond":12}},
     "bloom": {"name":"晴花","source":"PokéLife original pixel art","sprite":"original_bloom","activity":60,"sociability":65,"appetite":50}
   },
@@ -11,9 +11,11 @@
   "items": {
     "kibble": {"name":"基础口粮","sell":0,"rarity":"常见","meal":19,"travel":false,"icon":"bowl","note":"每天都有的基础口粮，可在食盆里随时取用。"},
     "berry": {"name":"树果","sell":2,"rarity":"常见","buy":4,"meal":32,"travel":true,"icon":"berry","note":"香甜的树果。可以直接投喂，也能装进行囊作旅途干粮。"},
-    "water_stone": {"stone":{"into":"vaporeon","experience":24,"bond":12},"name":"水之石","sell":14,"rarity":"珍稀","meal":null,"travel":false,"souvenir":true,"icon":"glass","note":"薄蓝石层里荡着水纹，是来自湖边的进化石。"},
-    "fire_stone": {"stone":{"into":"flareon","experience":24,"bond":12},"name":"火之石","sell":14,"rarity":"珍稀","meal":null,"travel":false,"souvenir":true,"icon":"ember","note":"握在爪里暖暖的，里面封着橘红火纹。"},
-    "thunder_stone": {"stone":{"into":"jolteon","experience":24,"bond":12},"name":"雷之石","sell":14,"rarity":"珍稀","meal":null,"travel":false,"souvenir":true,"icon":"bolt","note":"金黄色的晶面间嵌着闪电状纹路。"},
+    "water_stone": {"stone":{"into":"vaporeon","experience":24,"bond":12},"name":"水之石","sell":14,"rarity":"珍稀","meal":null,"travel":false,"souvenir":true,"icon":"water_stone","note":"薄蓝石层里荡着水纹，是来自湖边的进化石。"},
+    "fire_stone": {"stone":{"into":"flareon","experience":24,"bond":12},"name":"火之石","sell":14,"rarity":"珍稀","meal":null,"travel":false,"souvenir":true,"icon":"fire_stone","note":"握在爪里暖暖的，里面封着橘红火纹。"},
+    "thunder_stone": {"stone":{"into":"jolteon","experience":24,"bond":12},"name":"雷之石","sell":14,"rarity":"珍稀","meal":null,"travel":false,"souvenir":true,"icon":"thunder_stone","note":"金黄色的晶面间嵌着闪电状纹路。"},
+    "moon_stone": {"name":"月之石","sell":14,"rarity":"珍稀","meal":null,"travel":false,"souvenir":true,"icon":"moon_stone","note":"月见山深处的石头，夜里会泛起淡淡的光。皮皮、胖丁和尼多家族会对它有反应。"},
+    "leaf_stone": {"name":"叶之石","sell":14,"rarity":"珍稀","meal":null,"travel":false,"souvenir":true,"icon":"leaf_stone","note":"石心里嵌着一片叶脉，闻起来像雨后的草地。"},
     "shell": {"name":"潮线扇贝","sell":8,"rarity":"少见","meal":null,"travel":false,"souvenir":true,"icon":"shell","note":"退潮时留下的粉色贝壳，还留着细沙。"},
     "fern_leaf": {"name":"蕨叶书签","sell":6,"rarity":"少见","meal":null,"travel":false,"souvenir":true,"icon":"leaf","note":"森林里带回的蕨叶，叶尖还打着卷。"},
     "rubbing": {"name":"石纹拓片","sell":10,"rarity":"少见","meal":null,"travel":false,"souvenir":true,"icon":"paper","note":"从山顶石柱上拓下来的纹样。"},
@@ -105,6 +107,21 @@
     "greeting":"{name} 看见老朋友{place}，停下来打了个招呼。",
     "meet":"{name} 在{place}碰见了新朋友。",
     "evolve":"{name} 在陪伴中成长为了{place}。",
-    "memory":"{name} 盯着展示柜里的{place}看了好一会儿，像是想起了那次旅途。"
+    "memory":"{name} 盯着展示柜里的{place}看了好一会儿，像是想起了那次旅途。",
+    "meadow_pidgey":"一群波波从草尖上掠过，{name}追了几步，在它们落脚的地方捡到几粒种子。",
+    "creek_poliwag":"浅滩里的蚊香蝌蚪绕着{name}的爪子转圈，水底的玻璃石跟着晃了一下。",
+    "woodland_caterpie":"一只绿毛虫挂在枝头吐丝，{name}在它脚下找到一颗刚落的树果。",
+    "woodland_oddish":"走路草在树荫里散步，{name}跟在后面，看见落叶堆里露出一块叶之石。",
+    "lake_psyduck":"可达鸭抱着脑袋站在岸边。{name}陪它发了会儿呆，在水边捡到一块玻璃石。",
+    "lake_magikarp":"一条鲤鱼王在浅水里扑腾，溅起的水花里滚出一块水之石。",
+    "coast_staryu":"退潮后的礁石上，海星星的宝石一闪一闪。{name}在它身边拾到一块水之石。",
+    "coast_krabby":"大钳蟹横着走过沙滩，{name}学着它走了几步，在沙里摸到一枚扇贝。",
+    "cave_clefairy":"洞穴深处，一群皮皮围着月光转圈。{name}安静地看完，在原地发现了一块月之石。",
+    "cave_zubat":"超音蝠在头顶扑棱棱飞过，{name}躲进岩缝，摸到一块冰凉的月之石。",
+    "cave_geodude":"雨天的洞口滚进来一只小拳石。{name}帮它让开路，石堆里露出一块雷之石。",
+    "forest_pikachu":"草丛里冒出几点电光，一只皮卡丘跑远了，留下一块带着电纹的雷之石。",
+    "forest_bulbasaur":"妙蛙种子背上的种子沐浴着阳光。{name}在它身边的苔藓里找到一块叶之石。",
+    "ruins_abra":"石门后的凯西睡得正香，一眨眼就不见了。原地留着一块月之石。",
+    "market_meowth":"喵喵盯上了摊位上亮晶晶的木章，{name}抢先一步，把它买了下来。"
   }
 }

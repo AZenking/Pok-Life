@@ -13,23 +13,26 @@ pub(crate) fn window_origin(point: (i32, i32), scale: i32, bathing: bool) -> (i3
     (point.0 - inset, point.1 - inset)
 }
 
-// All coordinates are source pixels. Scaling after composition keeps the prop
-// and the pet on the same pixel grid at every supported desktop scale.
+// Draw props in logical pixels relative to the feet. Keep HD pets at full resolution.
 struct Canvas {
     width: i32,
+    origin: (i32, i32),
+    unit: i32,
     pixels: Vec<u8>,
 }
 
 impl Canvas {
     fn span(&mut self, y: i32, left: i32, right: i32, rgb: u32) {
         let height = self.pixels.len() as i32 / (4 * self.width);
-        if !(0..height).contains(&y) {
-            return;
-        }
         let [b, g, r, _] = rgb.to_le_bytes();
-        for x in left.max(0)..=right.min(self.width - 1) {
-            let i = ((y * self.width + x) * 4) as usize;
-            self.pixels[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+        let y0 = self.origin.1 + y * self.unit;
+        let left = (self.origin.0 + left * self.unit).max(0);
+        let right = (self.origin.0 + (right + 1) * self.unit).min(self.width);
+        for y in y0.max(0)..(y0 + self.unit).min(height) {
+            for x in left..right {
+                let i = ((y * self.width + x) * 4) as usize;
+                self.pixels[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+            }
         }
     }
 
@@ -52,17 +55,21 @@ impl Canvas {
     }
 }
 
-pub(crate) fn render(base: &Frame, tick: u8, herbal: bool) -> Frame {
-    let (width, height) = (base.width + 2 * PAD, base.height + 2 * PAD);
+pub(crate) fn render(base: &Frame, tick: u8, herbal: bool, unit: i32) -> Frame {
+    let pad = PAD * unit;
+    let (width, height) = (base.width + pad * 2, base.height + pad * 2);
+    let origin = (pad + base.anchor.0, pad + base.anchor.1);
     let mut canvas = Canvas {
         width,
+        origin,
+        unit,
         pixels: vec![0; (width * height * 4) as usize],
     };
-    let (cx, foot) = (PAD + base.anchor.0, PAD + base.anchor.1);
-    let half = (base.width / 2 + 2).clamp(10, 64);
+    let (cx, foot) = (0, 0);
+    let half = (base.width / (2 * unit) + 2).clamp(10, 64);
     let rim = foot - 7;
     let pipe = cx - half + 1;
-    let top = PAD + base.visible_bounds.1 - 8;
+    let top = (base.visible_bounds.1 - base.anchor.1) / unit - 8;
     for y in top + 2..rim {
         canvas.span(y, pipe - 1, pipe - 1, 0x486d81);
         canvas.span(y, pipe, pipe, 0xa5caca);
@@ -97,10 +104,12 @@ pub(crate) fn render(base: &Frame, tick: u8, herbal: bool) -> Frame {
         if pixel[3] == 0 {
             continue;
         }
-        let x = PAD + i as i32 % base.width;
-        let y = PAD + i as i32 / base.width - 5 + bob;
+        let x = pad + i as i32 % base.width;
+        let y = pad + i as i32 / base.width + (bob - 5) * unit;
         let j = ((y * width + x) * 4) as usize;
-        canvas.pixels[j..j + 4].copy_from_slice(pixel);
+        for (out, &src) in canvas.pixels[j..j + 4].iter_mut().zip(pixel) {
+            *out = src.saturating_add((u16::from(*out) * u16::from(255 - pixel[3]) / 255) as u8);
+        }
     }
 
     // The rolled rim, enamel wall and two short feet cover only the lowest rows.
@@ -143,5 +152,5 @@ pub(crate) fn render(base: &Frame, tick: u8, herbal: bool) -> Frame {
     if (21..24).contains(&tick) {
         canvas.glint(cx + half - 2, rim - 6, 1);
     }
-    Frame::new(width, height, (cx, foot), base.millis, canvas.pixels)
+    Frame::new(width, height, origin, base.millis, canvas.pixels)
 }

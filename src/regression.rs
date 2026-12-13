@@ -597,7 +597,12 @@ fn creek_journey_catches_up_offline_and_rewards_once() {
         .collect();
     assert_eq!(
         notes.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
-        ["trip_depart", "creek_pool", "creek_home", "trip"]
+        [
+            "trip_depart",
+            Route::Creek.encounter(trip.seed, trip.rainy).note.as_str(),
+            "creek_home",
+            "trip"
+        ]
     );
     assert!(notes.windows(2).all(|pair| pair[0].at < pair[1].at));
     assert!(notes[3].postcard.as_ref().unwrap().contains("林间浅溪"));
@@ -1210,5 +1215,128 @@ fn older_saves_keep_pets_and_failed_hatching_keeps_the_egg() -> io::Result<()> {
     assert_eq!(session.world.eggs.len(), 1);
     assert_eq!(session.world.pets.len(), 1);
     assert_eq!(session.store.load()?.0.eggs[0].trip, key);
+    Ok(())
+}
+
+#[test]
+fn hd_library_prefers_local_frames_and_keeps_fallbacks_on_corruption() -> io::Result<()> {
+    let temp = Temp::new();
+    let dir = temp.0.join("bulbasaur");
+    write_animation_fixture(&dir, false)?;
+    fs::write(
+        dir.join("asset.json"),
+        r#"{"species":{"dex":1,"name":"测试","source":"local","sprite":"bulbasaur","activity":42,"sociability":50,"appetite":50}}"#,
+    )?;
+    let mut content = Content::default();
+    assert!(content.load_hd(&temp.0).is_empty());
+    assert_eq!(content.species["bulbasaur"].name, "测试");
+    assert_eq!(content.hd["bulbasaur"], dir);
+    let images = AnimationSet::load(&dir)?;
+    assert!(!images.has(Pose::Run));
+    assert_eq!(
+        images.frame(Pose::Run, 0, 0).pixels,
+        images.frame(Pose::Walk, 0, 0).pixels
+    );
+    assert_eq!(
+        images.frame(Pose::Groom, 0, 0).pixels,
+        images.frame(Pose::Eat, 0, 0).pixels
+    );
+    fs::write(dir.join("walk.plf"), b"broken")?;
+    let mut content = Content::default();
+    assert_eq!(content.load_hd(&temp.0).len(), 1);
+    assert!(!content.hd.contains_key("bulbasaur"));
+    assert_eq!(content.species["bulbasaur"].name, "妙蛙种子");
+    Ok(())
+}
+
+#[test]
+fn hd_frames_keep_foot_anchor_and_alpha_during_bathing() {
+    let animation = AnimationSet::original(false);
+    let frame = animation.frame(Pose::Idle, 0, 0);
+    for zoom in 2..=4 {
+        let hd = frame.resize_hd(zoom * 100);
+        assert_eq!(hd.anchor, (5 * zoom, 10 * zoom));
+        let bath = crate::sprite::bath::render(&hd, 9, true, zoom);
+        let origin = crate::sprite::bath::window_origin((0, 0), zoom, true);
+        assert_eq!(
+            (origin.0 + bath.anchor.0, origin.1 + bath.anchor.1),
+            hd.anchor
+        );
+        assert!(bath
+            .pixels
+            .chunks_exact(4)
+            .all(|p| p[..3].iter().all(|&c| c <= p[3])));
+    }
+}
+
+#[test]
+#[ignore = "requires a complete local HD library"]
+fn all_hd_assets_load_through_the_runtime_decoder() -> io::Result<()> {
+    let mut content = Content::default();
+    let errors = content.load_hd(Path::new("private_assets/hd"));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(content.hd.len(), 151);
+    for (key, dir) in &content.hd {
+        let images = AnimationSet::load(dir)?;
+        let portrait = AnimationSet::portrait(dir)?;
+        assert!(portrait.width.max(portrait.height) >= 90, "{key}");
+        {
+            let steps = AnimationSet::load(&dir.join("pixel"))?;
+            assert!(steps.pixel_art() && !images.pixel_art());
+            for action in Pose::ALL {
+                assert!(steps.has(action));
+                let (n, dirs) = steps.count(action);
+                for i in 0..n {
+                    for d in 0..dirs {
+                        let (x, y, r, b) = steps.frame(action, d, i).visible_bounds;
+                        assert!(r > x && b > y, "{key} {action:?} {i}");
+                    }
+                }
+            }
+            for action in [Pose::Walk, Pose::Run, Pose::Hop, Pose::Idle] {
+                assert_eq!(steps.count(action).1, 8, "{key}");
+            }
+        }
+        if matches!(key.as_str(), "squirtle" | "wartortle") {
+            let frame = images.frame(Pose::Idle, 0, 0).resize_hd(60);
+            let (_, top, _, bottom) = frame.visible_bounds;
+            assert!((64..=75).contains(&(bottom - top)));
+            for pose in [Pose::Walk, Pose::Run, Pose::Hop] {
+                assert_eq!(images.count(pose).1, 8);
+                assert_ne!(
+                    images.frame(pose, 0, 0).pixels,
+                    images.frame(pose, 4, 0).pixels
+                );
+            }
+        }
+        for pose in Pose::ALL {
+            assert!(images.has(pose), "{key} {pose:?}");
+            let (n, d) = images.count(pose);
+            if matches!(pose, Pose::Walk | Pose::Idle | Pose::Hop | Pose::Run) {
+                assert!(matches!(d, 2 | 8), "{key} {pose:?}");
+            } else {
+                assert_eq!(d, 1);
+            }
+            if matches!(pose, Pose::Walk | Pose::Run) {
+                assert!(images.frame(pose, 0, 0).millis <= 35, "{key} {pose:?}");
+            }
+            if d == 2 {
+                assert_eq!(
+                    images.frame(pose, 2, 0).pixels,
+                    images.frame(pose, 3, 0).pixels
+                );
+                assert_eq!(
+                    images.frame(pose, 0, 0).pixels,
+                    images.frame(pose, 6, 0).pixels
+                );
+            }
+            assert!(n >= 8);
+            let first = images.frame(pose, 0, 0);
+            assert!(
+                (1..n).any(|i| images.frame(pose, 0, i).pixels != first.pixels),
+                "{key} {pose:?}"
+            );
+        }
+    }
     Ok(())
 }

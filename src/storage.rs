@@ -16,6 +16,7 @@ const MAX_SAVE: u64 = 16 * 1024 * 1024;
 #[cfg(any(windows, test))]
 pub(crate) struct Settings {
     pub scale: i32,
+    pub model_species: BTreeSet<String>,
     pub range: i32,
     pub topmost: bool,
     pub approach: bool,
@@ -38,6 +39,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             scale: 3,
+            model_species: BTreeSet::new(),
             range: 0,
             topmost: true,
             approach: true,
@@ -59,6 +61,14 @@ impl Default for Settings {
 
 #[cfg(any(windows, test))]
 impl Settings {
+    pub fn size_label(&self) -> &'static str {
+        match self.scale {
+            2 => "小",
+            3 => "标准",
+            _ => "大",
+        }
+    }
+
     pub fn range_label(&self) -> String {
         if self.range == 0 {
             "整屏".into()

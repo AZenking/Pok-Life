@@ -55,6 +55,23 @@ python tools/prepare_eevee.py
 
 界面配色和页眉风景由地区主题决定，内置常磐森林、橘子群岛、月见山之夜和雪峰市四套，在设置里切换。可以在数据目录的 `themes` 下添加自己的主题，用 `pokelife.exe --ui-preview 目录` 预览全部页面。[主题格式](docs/主题.md)
 
+## 本地高清素材
+
+在项目根目录运行下列命令可从本地索引生成初代 151 个物种的动画和立绘。生成阶段需要支持 OpenGL 3.3 的显卡。桌宠启动后只读生成好的帧，无需 Python。素材和存档互相独立，生成目录 `private_assets/hd` 约占 6.3 GB，不随 Git 或公共压缩包分发。
+
+```powershell
+python -m pip install numpy scipy pillow opencv-python-headless moderngl glcontext
+python tools/bake_hd.py ".\宝可梦高清素材\素材索引.csv" private_assets/hd
+```
+
+- 索引需和原始素材目录放在一起。使用 `--ids 92 93 94 --force` 可以只重做指定编号。生成完重启桌宠，缺包时继续用现有角色包或内置外观。
+- 桌宠默认使用素材包里的 [SpriteCollab](https://github.com/PMDCollab/SpriteCollab) 2D 动作。右键可在「切换立体动作」和「切换八向像素动作」之间切换，偏好按物种保存。领养卡和图鉴继续用 HOME 图。
+- 像素版从本地动画表读取原始像素和帧时长，使用 Scale2x 处理斜线，再按最近邻方式缩放。标准大小以正面待机约 72 像素为基准，保留各自的长宽比。原画分辨率因物种和动作而异。每只的来源、署名和所用动作记录在 `pixel/source.json`。
+- 初代 151 只均有八方向待机、散步、跳跃和单方向睡眠。跑步复用步行帧，按实际位移调整步频。没有专用进食和醒来动作时，用待机、睡姿和小幅位移补过渡。只更新像素版可运行 `python tools/bake_steps.py "索引路径" private_assets/hd`，可追加 `--ids 7 8`。
+- 立体版主要使用 GLB 骨骼模型。杰尼龟和卡咪龟使用高清动图的脸部贴图与补建的八向骨架，另有 47 个物种保留动态 WebP 和左右镜像。耿鬼正面待机也使用动态 WebP。生成脚本在 `tools/bake_hd.py`、`tools/turtle_rig.py`。
+- 桌面移动按经过的时间计算速度和加减速。远处的窗沿会先走近再起跳，移动目标和暂停恢复均有单步距离上限。
+- 完整生成后可用 `cargo test --locked --release all_hd_assets -- --ignored` 检查所有物种的立绘和动作解码。
+
 ## 备份和资源包
 
 个人资料保存在 `%LOCALAPPDATA%\PokeLife`。如需独立试玩档，可先设置 `POKELIFE_DATA_DIR` 再启动。设置里的「导出备份」会在数据目录写入带时间戳的 JSON。更换或移除程序目录之后，个人资料仍可从数据目录读取。

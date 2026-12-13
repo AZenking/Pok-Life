@@ -119,6 +119,7 @@ enum Phase {
     Approach(Instant),
     ToEdge(Point),
     Climb(Point),
+    Takeoff(Destination),
     Jump {
         from: Point,
         to: Destination,
@@ -150,6 +151,11 @@ pub(super) struct Explorer {
     phase: Phase,
     seed: u64,
     next_visit: Instant,
+    updated: Instant,
+    remainder: (f64, f64),
+    speed: f64,
+    facing: (f64, f64),
+    tracking: bool,
 }
 
 pub(super) fn towards(from: Point, to: Point, speed: f64) -> Point {
@@ -166,6 +172,11 @@ impl Explorer {
         Self {
             phase: Phase::Rest(now + Duration::from_millis(800 + id % 7 * 420)),
             seed: id,
+            updated: now,
+            remainder: (0., 0.),
+            speed: 0.,
+            facing: (0., 0.),
+            tracking: false,
             next_visit: now + Duration::from_secs(12),
         }
     }
@@ -179,6 +190,10 @@ impl Explorer {
     }
 
     pub(super) fn interrupt(&mut self, now: Instant) {
+        self.updated = now;
+        self.tracking = false;
+        self.speed = 0.;
+        self.remainder = (0., 0.);
         self.phase = Phase::Rest(now + Duration::from_secs(2));
     }
 
@@ -194,9 +209,11 @@ impl Explorer {
                 | Phase::Approach(_)
                 | Phase::ToEdge(_)
                 | Phase::Climb(_)
+                | Phase::Takeoff(_)
                 | Phase::Jump { .. }
                 | Phase::Fall
-        ) || matches!(self.phase,Phase::Watch{offset,stroll_to,..} if offset!=stroll_to)
+        ) || self.tracking
+            || matches!(self.phase,Phase::Watch{offset,stroll_to,..} if offset!=stroll_to)
     }
 
     pub(super) fn can_greet(&self) -> bool {
@@ -226,6 +243,7 @@ impl Explorer {
             Phase::ToEdge(_) => ("走向屏幕边缘", Pose::Walk),
             Phase::Climb(_) => ("沿着屏幕攀爬", Pose::Walk),
             Phase::Approach(_) => ("过来看看你", Pose::Walk),
+            Phase::Takeoff(_) => ("走向落脚点", Pose::Walk),
             Phase::Jump { .. } => ("跳跃中", Pose::Hop),
             Phase::Watch {
                 offset, stroll_to, ..
@@ -242,7 +260,64 @@ impl Explorer {
         matches!(self.phase, Phase::Approach(_))
     }
 
+    pub(super) fn heading_vector(&self) -> Point {
+        (
+            (self.facing.0 * 100.).round() as i32,
+            (self.facing.1 * 100.).round() as i32,
+        )
+    }
+
+    // Integrate in pixels per second, carrying the fractional part across frames.
+    fn stride(&mut self, foot: Point, target: Point, cruise: f64, dt: f64) -> Point {
+        let (rx, ry) = self.remainder;
+        let (x, y) = (
+            (target.0 - foot.0) as f64 - rx,
+            (target.1 - foot.1) as f64 - ry,
+        );
+        let distance = x.hypot(y);
+        let accel = cruise * 5.;
+        self.speed = (self.speed + accel * dt)
+            .min(cruise)
+            .min((2. * accel * distance).sqrt());
+        if distance <= self.speed * dt || distance < 0.5 {
+            self.remainder = (0., 0.);
+            self.speed = 0.;
+            return target;
+        }
+        let r = self.speed * dt / distance;
+        let (dx, dy) = (rx + x * r, ry + y * r);
+        self.remainder = (dx - dx.round(), dy - dy.round());
+        (foot.0 + dx.round() as i32, foot.1 + dy.round() as i32)
+    }
+
     pub(super) fn step(&mut self, now: Instant, foot: Point, outing: Outing<'_>) -> Point {
+        // A drag, hover pause, asset load or resumed PC must not fast-forward the pet.
+        let dt = now
+            .saturating_duration_since(self.updated)
+            .as_secs_f64()
+            .clamp(0.001, 0.034);
+        self.updated = now;
+        if !self.animating() {
+            self.speed = 0.;
+            self.remainder = (0., 0.);
+            self.facing = (0., 0.);
+        }
+        self.tracking = false;
+        let next = self.advance(now, foot, outing, dt);
+        let delta = ((next.0 - foot.0) as f64, (next.1 - foot.1) as f64);
+        if delta != (0., 0.) {
+            let k = if self.facing == (0., 0.) {
+                1.
+            } else {
+                1. - (-dt * 12.).exp()
+            };
+            self.facing.0 += (delta.0 - self.facing.0) * k;
+            self.facing.1 += (delta.1 - self.facing.1) * k;
+        }
+        next
+    }
+
+    fn advance(&mut self, now: Instant, foot: Point, outing: Outing<'_>, dt: f64) -> Point {
         let Outing {
             area,
             home,
@@ -305,14 +380,10 @@ impl Explorer {
                     let l = left.max(e.left);
                     let r = right.min(e.right);
                     let x = l + self.roll((r - l + 1) as u64) as i32;
-                    self.phase = Phase::Jump {
-                        from: foot,
-                        to: Destination::Window {
-                            window: e.window,
-                            offset: x - e.origin,
-                        },
-                        start: now,
-                    };
+                    self.phase = Phase::Takeoff(Destination::Window {
+                        window: e.window,
+                        offset: x - e.origin,
+                    });
                 } else {
                     let x = left + self.roll((right - left + 1) as u64) as i32;
                     let y = top + self.roll((bottom - top + 1) as u64) as i32;
@@ -336,11 +407,11 @@ impl Explorer {
                     self.rest(now, curiosity);
                     return foot;
                 }
-                towards(foot, (x, y), 5.0)
+                self.stride(foot, (x, y), 112., dt)
             }
             Phase::ToEdge(goal) => {
                 let target = (goal.0.clamp(left, right), goal.1.clamp(top, bottom));
-                let pos = towards(foot, target, 6.0);
+                let pos = self.stride(foot, target, 115., dt);
                 if pos == target {
                     let direction = if pos.1 - top > bottom - pos.1 { -1 } else { 1 };
                     self.phase =
@@ -350,7 +421,7 @@ impl Explorer {
             }
             Phase::Climb(goal) => {
                 let target = (goal.0.clamp(left, right), goal.1.clamp(top, bottom));
-                let pos = towards(foot, target, 3.0);
+                let pos = self.stride(foot, target, 68., dt);
                 if pos == target {
                     self.rest(now, curiosity);
                 }
@@ -358,11 +429,34 @@ impl Explorer {
             }
             Phase::Stroll(goal) | Phase::Run(goal) => {
                 let goal = (goal.0.clamp(left, right), goal.1.clamp(top, bottom));
-                let pos = towards(foot, goal, if self.running() { 8.0 } else { 4.0 });
+                let pos = self.stride(foot, goal, if self.running() { 158. } else { 86. }, dt);
                 if pos == goal {
                     self.rest(now, curiosity);
                 }
                 pos
+            }
+            Phase::Takeoff(to) => {
+                let target = match to {
+                    Destination::Window { window, offset } => point_on(window, offset),
+                    Destination::Desktop(p) => {
+                        Some((p.0.clamp(left, right), p.1.clamp(top, bottom)))
+                    }
+                };
+                let Some(goal) = target else {
+                    self.rest(now, curiosity);
+                    return foot;
+                };
+                if (f64::from(goal.0 - foot.0)).hypot(f64::from(goal.1 - foot.1)) > 218. {
+                    return self.stride(foot, goal, 119., dt);
+                }
+                self.speed = 0.;
+                self.remainder = (0., 0.);
+                self.phase = Phase::Jump {
+                    from: foot,
+                    to,
+                    start: now,
+                };
+                foot
             }
             Phase::Jump { from, to, start } => {
                 let goal = match to {
@@ -376,7 +470,13 @@ impl Explorer {
                     return foot;
                 };
                 let t = (now.saturating_duration_since(start).as_secs_f64() / 1.15).min(1.0);
+                // Even if the target window moves midair, approach it without teleporting.
+                let limit = (310. * dt).max(1.);
                 if t >= 1.0 {
+                    let next = towards(foot, goal, limit);
+                    if next != goal {
+                        return next;
+                    }
                     if let Destination::Window { window, offset } = to {
                         let e = edges
                             .iter()
@@ -400,9 +500,14 @@ impl Explorer {
                     }
                     return goal;
                 }
-                let x = f64::from(from.0) + f64::from(goal.0 - from.0) * t;
-                let y = f64::from(from.1) + f64::from(goal.1 - from.1) * t - 180.0 * t * (1.0 - t);
-                constrain((x.round() as i32, y.round() as i32), area)
+                let s = t * t * (3. - 2. * t);
+                let x = f64::from(from.0) + f64::from(goal.0 - from.0) * s;
+                let y = f64::from(from.1) + f64::from(goal.1 - from.1) * s - 156.0 * t * (1.0 - t);
+                towards(
+                    foot,
+                    constrain((x.round() as i32, y.round() as i32), area),
+                    limit,
+                )
             }
             Phase::Watch {
                 window,
@@ -426,14 +531,15 @@ impl Explorer {
                             bottom,
                         )),
                     };
-                    self.phase = Phase::Jump {
-                        from: pos,
-                        to,
-                        start: now,
-                    };
-                    return pos;
+                    self.phase = Phase::Takeoff(to);
+                    return foot;
                 }
-                let next = offset + (stroll_to - offset).clamp(-2, 2);
+                if pos != foot {
+                    let next = towards(foot, pos, (300. * dt).max(1.));
+                    self.tracking = next != pos;
+                    return next;
+                }
+                let next = offset + (stroll_to - offset).clamp(-1, 1);
                 if let Some(p) = point_on(window, next) {
                     self.phase = Phase::Watch {
                         window,
@@ -453,7 +559,8 @@ impl Explorer {
                 }
             }
             Phase::Fall => {
-                let y = (foot.1 + 12).min(bottom);
+                self.speed = (self.speed + 770. * dt).min(295.);
+                let y = (foot.1 + (self.speed * dt).round().max(1.) as i32).min(bottom);
                 if y == bottom {
                     self.rest(now, curiosity);
                 }
@@ -564,6 +671,59 @@ mod tests {
     }
 
     #[test]
+    fn vertical_travel_has_no_teleport_after_pause_or_moving_target() {
+        let start = Instant::now();
+        let mut explorer = Explorer::new(1, start);
+        let mut foot = (450, 1040);
+        explorer.phase = Phase::Takeoff(Destination::Window {
+            window: 2,
+            offset: 450,
+        });
+        let mut edge = Ledge {
+            window: 2,
+            origin: 0,
+            left: 100,
+            right: 800,
+            y: 120,
+        };
+        let mut moved = false;
+        for tick in 1..900 {
+            if matches!(explorer.phase, Phase::Jump { .. }) && !moved {
+                edge.y = 570;
+                moved = true;
+            }
+            let now = start + Duration::from_millis(17 * tick + if tick >= 421 { 800 } else { 0 });
+            let next = explorer.step(
+                now,
+                foot,
+                Outing {
+                    area: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 900,
+                        bottom: 1080,
+                    },
+                    home: 450,
+                    range: 0,
+                    curiosity: 50,
+                    walking: true,
+                    edges: &[edge],
+                    owner: None,
+                    sociability: 0,
+                    vigor: 0,
+                },
+            );
+            assert!((next.1 - foot.1).abs() <= 11);
+            foot = next;
+            if explorer.arrived() {
+                break;
+            }
+        }
+        assert!(moved && explorer.arrived());
+        assert_eq!(foot, (450, 570));
+    }
+
+    #[test]
     fn a_second_window_can_be_reached_from_a_perch() {
         let area = RECT {
             left: 0,
@@ -609,7 +769,14 @@ mod tests {
                 vigor: 0,
             };
             let mut foot = pet.step(start, (140, 200), outing);
-            foot = pet.step(start + Duration::from_secs(2), foot, outing);
+            for tick in 1..=390 {
+                let next = pet.step(start + Duration::from_millis(17 * tick), foot, outing);
+                assert!((next.0 - foot.0).abs() <= 6 && (next.1 - foot.1).abs() <= 6);
+                foot = next;
+                if matches!(pet.phase, Phase::Watch { .. } | Phase::Rest(_)) {
+                    break;
+                }
+            }
             if matches!(pet.phase, Phase::Watch { window: 2, .. }) {
                 assert_eq!(foot.1, 360);
                 crossed = true;

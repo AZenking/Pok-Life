@@ -102,7 +102,7 @@ pub(super) fn buttons(page: Page, tabs: bool) -> Vec<Button> {
     }
     list.extend(match page {
         Page::Status => vec![
-            b(PROFILE, "个性档案", [320, 248, 104, 28], Plain, None),
+            b(PROFILE, "个性档案", [320, 248, 104, 28], Plain, Some(Card)),
             b(FEED, "喂树果", grid4(0, 372, 46), Primary, Some(Berry)),
             b(KIBBLE, "喂口粮", grid4(1, 372, 46), Tool, Some(Bowl)),
             b(BATH, "洗澡", grid4(2, 372, 46), Tool, Some(Bath)),
@@ -122,18 +122,18 @@ pub(super) fn buttons(page: Page, tabs: bool) -> Vec<Button> {
                 Some(Bowl),
             ),
             b(PARTNERS, "邀请伙伴", [127, 428, 103, 42], Tool, Some(Heart)),
-            b(KITCHEN, "备餐", [236, 428, 72, 42], Tool, None),
-            b(DISPLAY, "展示柜", [314, 428, 82, 42], Tool, None),
-            b(FURNISH, "布置", [402, 428, 76, 42], Tool, None),
+            b(KITCHEN, "备餐", [236, 428, 72, 42], Tool, Some(Pot)),
+            b(DISPLAY, "展示柜", [314, 428, 82, 42], Tool, Some(Trophy)),
+            b(FURNISH, "布置", [402, 428, 76, 42], Tool, Some(Chair)),
             b(NEXT, "切换宠物", [484, 428, 100, 42], Plain, Some(Swap)),
         ],
         Page::Bag => vec![
             b(KITCHEN, "备餐喂食", [16, 428, 104, 42], Primary, Some(Bowl)),
             b(PACK, "准备行囊", [126, 428, 110, 42], Tool, Some(Pack)),
-            b(ITEMS, "物品手册", [242, 428, 100, 42], Tool, None),
-            b(MARKET, "收购摊", [348, 428, 86, 42], Tool, None),
-            b(NEWER, "上一页", [440, 428, 69, 42], Plain, None),
-            b(OLDER, "下一页", [515, 428, 69, 42], Plain, None),
+            b(ITEMS, "物品手册", [242, 428, 100, 42], Tool, Some(Manual)),
+            b(MARKET, "收购摊", [348, 428, 86, 42], Tool, Some(Coin)),
+            b(NEWER, "上一页", [440, 428, 69, 42], Plain, Some(Left)),
+            b(OLDER, "下一页", [515, 428, 69, 42], Plain, Some(Right)),
         ],
         Page::Journal => vec![
             b(NEXT, "切换宠物", grid4(0, 432, 36), Plain, Some(Swap)),
@@ -1080,7 +1080,11 @@ unsafe fn dex(p: &Paint, t: &Theme, cards: &[DexCard], found: usize, total: usiz
             );
         }
         p.text(
-            &format!("No.{:03}", card.number),
+            &if card.number == 0 {
+                "原创".to_owned()
+            } else {
+                format!("No.{:03}", card.number)
+            },
             rect(x + 10, y + 10, 60, 14),
             10,
             700,
@@ -1466,10 +1470,14 @@ pub(super) unsafe fn draw_item(item: &DRAWITEMSTRUCT) -> bool {
                     } else {
                         15
                     };
-                    let scale = if h >= 40 { 2 } else { 1 }
-                        + i32::from(w > 110 && h >= 40 && spec.kind != Kind::Tab);
-                    let icon_w = spec.icon.map_or(0, |_| 10 * scale + 6);
                     let text_w = p.text_width(&label, size, 600);
+                    // Largest icon that still leaves room for the label in narrow buttons.
+                    let mut scale = if h >= 40 { 2 } else { 1 }
+                        + i32::from(w > 110 && h >= 40 && spec.kind != Kind::Tab);
+                    while scale > 1 && 10 * scale + 6 + text_w > w - 8 {
+                        scale -= 1;
+                    }
+                    let icon_w = spec.icon.map_or(0, |_| 10 * scale + 6);
                     let start = (w - icon_w - text_w) / 2;
                     let ink = if matches!(spec.kind, Kind::Primary) || active {
                         pal.accent_ink.0

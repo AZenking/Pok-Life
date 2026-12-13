@@ -100,6 +100,10 @@ impl Layer {
             checked(!instance.is_null())?;
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(pet_window),
+                hIcon: crate::native::app_icon(
+                    SM_CXICON,
+                    windows_sys::Win32::UI::HiDpi::GetDpiForSystem(),
+                )?,
                 hInstance: instance,
                 lpszClassName: class.as_ptr(),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -456,8 +460,60 @@ pub(crate) fn run() -> io::Result<()> {
 }
 
 pub(crate) fn pump(millis: u32) -> io::Result<bool> {
+    wait_messages(null_mut(), millis)
+}
+
+// Use a per-loop timer for short waits without changing the machine-wide timer resolution.
+pub(crate) struct FrameTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl FrameTimer {
+    pub fn new() -> Self {
+        use windows_sys::Win32::System::Threading::*;
+        Self(unsafe {
+            CreateWaitableTimerExW(
+                null(),
+                null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        })
+    }
+    pub fn pump_until(&self, deadline: Instant) -> io::Result<bool> {
+        use windows_sys::Win32::System::Threading::SetWaitableTimer;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return pump(0);
+        }
+        let millis = remaining.as_nanos().div_ceil(1_000_000).min(1000) as u32;
+        if !self.0.is_null() && millis <= 100 {
+            let due = -(remaining.as_nanos().div_ceil(100) as i64);
+            if unsafe { SetWaitableTimer(self.0, &due, 0, None, null(), 0) } != 0 {
+                return wait_messages(self.0, millis + 16);
+            }
+        }
+        pump(millis)
+    }
+}
+
+impl Drop for FrameTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn wait_messages(timer: windows_sys::Win32::Foundation::HANDLE, millis: u32) -> io::Result<bool> {
     unsafe {
-        let wait = MsgWaitForMultipleObjectsEx(0, null(), millis, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let wait = MsgWaitForMultipleObjectsEx(
+            u32::from(!timer.is_null()),
+            &timer,
+            millis,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        );
         if wait == windows_sys::Win32::Foundation::WAIT_FAILED {
             return Err(io::Error::last_os_error());
         }

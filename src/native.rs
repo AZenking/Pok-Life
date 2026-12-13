@@ -19,7 +19,7 @@ pub(crate) unsafe fn status_tab(msg: &MSG) -> bool {
 }
 
 use crate::{
-    desktop::{checked, pump, Layer, TestDesktop},
+    desktop::{checked, FrameTimer, Layer, TestDesktop},
     game::{Activity, Care, Together, World},
     session::{Session, DITTO, EEVEE},
     sprite::{bath, AnimationSet, Pose},
@@ -118,6 +118,7 @@ unsafe extern "system" fn control(window: HWND, message: u32, w: WPARAM, l: LPAR
             0
         }
         WM_DPICHANGED => {
+            window_icons(window, (w & 0xffff) as u32);
             if l != 0 {
                 let r = *(l as *const RECT);
                 SetWindowPos(
@@ -191,11 +192,39 @@ impl Drop for Window {
     }
 }
 
+// LR_SHARED keeps ownership with Windows, including across tray recreation.
+pub(crate) fn app_icon(metric: i32, dpi: u32) -> io::Result<HICON> {
+    unsafe {
+        let size = GetSystemMetricsForDpi(metric, dpi);
+        let icon = LoadImageW(
+            GetModuleHandleW(null()),
+            1usize as *const u16,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_SHARED,
+        );
+        checked(!icon.is_null())?;
+        Ok(icon)
+    }
+}
+
+fn window_icons(window: HWND, dpi: u32) {
+    for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+        if let Ok(icon) = app_icon(metric, dpi) {
+            unsafe {
+                SendMessageW(window, WM_SETICON, kind as usize, icon as LPARAM);
+            }
+        }
+    }
+}
+
 fn register() -> io::Result<()> {
     unsafe {
         let class = wide(CONTROL_CLASS);
         let data = WNDCLASSW {
             lpfnWndProc: Some(control),
+            hIcon: app_icon(SM_CXICON, GetDpiForSystem())?,
             hInstance: GetModuleHandleW(null()),
             lpszClassName: class.as_ptr(),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -224,6 +253,7 @@ fn control_window(name: &str, style: u32, width: i32, height: i32) -> io::Result
         )
     };
     checked(!handle.is_null())?;
+    window_icons(handle, unsafe { GetDpiForWindow(handle) });
     Ok(Window(handle))
 }
 
@@ -236,7 +266,7 @@ impl Tray {
         icon.uID = 1;
         icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         icon.uCallbackMessage = TRAY;
-        icon.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+        icon.hIcon = app_icon(SM_CXSMICON, unsafe { GetDpiForSystem() })?;
         for (out, text) in icon.szTip.iter_mut().zip(wide(TITLE)) {
             *out = text;
         }
@@ -329,6 +359,7 @@ const PROFILE: usize = 153;
 const NURSERY: usize = 154;
 const HATCH: usize = 155;
 const SLOT: usize = 156;
+const SWITCH_STEPS: usize = 157;
 const LAST_SLOT: usize = SLOT + eggs::CAPACITY - 1;
 const PICK: usize = 160;
 const PICK_EGG: usize = PICK + 3;
@@ -557,7 +588,7 @@ fn menu(owner: HWND, items: &[(usize, &str)]) -> usize {
     }
 }
 
-fn asset_root() -> io::Result<PathBuf> {
+pub(crate) fn asset_root() -> io::Result<PathBuf> {
     let cwd = std::env::current_dir()?.join("private_assets");
     if cwd.is_dir() {
         return Ok(cwd);
@@ -695,6 +726,29 @@ struct Animal {
     bubble: Option<reaction::Bubble>,
     evolution_until: Option<Instant>,
     painted_feedback: u8,
+    scaled: Option<crate::sprite::Frame>,
+    hd_percent: i32,
+    gait: Gait,
+    painted_direction: usize,
+}
+
+/// A complete stride is two footfalls. Keep its phase when changing heading
+/// or switching between a walk and a run, and stop stepping when stationary.
+#[derive(Default)]
+struct Gait {
+    previous: Option<(i32, i32)>,
+    phase: f64,
+}
+
+impl Gait {
+    fn step(&mut self, foot: (i32, i32), percent: i32, running: bool, count: usize) -> usize {
+        if let Some((x, y)) = self.previous.replace(foot) {
+            let distance = f64::from(foot.0 - x).hypot(f64::from(foot.1 - y));
+            let stride = (if running { 94. } else { 70. }) * f64::from(percent) / 100.;
+            self.phase = (self.phase + distance.min(8.) / stride).fract();
+        }
+        (self.phase * count as f64) as usize
+    }
 }
 
 impl Animal {
@@ -720,6 +774,10 @@ impl Animal {
             bubble: None,
             evolution_until: None,
             painted_feedback: 0,
+            scaled: None,
+            hd_percent: 100,
+            gait: Gait::default(),
+            painted_direction: 0,
         })
     }
 }
@@ -782,9 +840,22 @@ fn species_art<'a>(
     content: &crate::content::Content,
     root: &Path,
     notices: &mut Vec<String>,
+    pixel: bool,
 ) -> &'a AnimationSet {
     if !cache.contains_key(id) {
         let art = match (id, content.species.get(id)) {
+            _ if content.hd.contains_key(id) => {
+                let dir = &content.hd[id];
+                let loaded = if pixel {
+                    AnimationSet::load(&dir.join("pixel")).or_else(|_| AnimationSet::load(dir))
+                } else {
+                    AnimationSet::load(dir)
+                };
+                loaded.unwrap_or_else(|error| {
+                    notices.push(format!("{id} 高清素材不可用：{error}"));
+                    AnimationSet::original(false)
+                })
+            }
             ("bloom", _) => AnimationSet::original(true),
             ("sprout" | EEVEE, _) | (_, None) => AnimationSet::original(false),
             (_, Some(species)) if species.sprite.starts_with("companion_") => {
@@ -808,6 +879,8 @@ struct App {
     panel: Option<Panel>,
     animals: BTreeMap<u64, Animal>,
     images: BTreeMap<String, AnimationSet>,
+    /// Idle portraits for Pokédex and adoption cards, loaded without the full animation set.
+    cards: BTreeMap<(String, bool), Option<Portrait>>,
     eevee: Option<AnimationSet>,
     mess: BTreeMap<u64, Layer>,
     balls: BTreeMap<u64, Layer>,
@@ -845,18 +918,22 @@ impl App {
         smoke: Option<Smoke>,
         eevee_dir: &Path,
     ) -> io::Result<Self> {
-        let eevee = match AnimationSet::load(eevee_dir) {
-            Ok(assets) => Some(assets),
-            Err(error) => {
-                if error.kind() != io::ErrorKind::NotFound
-                    || eevee_dir.is_dir()
-                    || session.world.pets.iter().any(|pet| pet.species == EEVEE)
-                {
-                    session
-                        .asset_notices
-                        .push(format!("伊布动画不可用：{error}"));
+        let eevee = if session.content.hd.contains_key(EEVEE) {
+            None
+        } else {
+            match AnimationSet::load(eevee_dir) {
+                Ok(assets) => Some(assets),
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::NotFound
+                        || eevee_dir.is_dir()
+                        || session.world.pets.iter().any(|pet| pet.species == EEVEE)
+                    {
+                        session
+                            .asset_notices
+                            .push(format!("伊布动画不可用：{error}"));
+                    }
+                    None
                 }
-                None
             }
         };
         let selected = session.world.pets.first().map(|pet| pet.id);
@@ -874,6 +951,7 @@ impl App {
             panel: None,
             animals: BTreeMap::new(),
             images: BTreeMap::new(),
+            cards: BTreeMap::new(),
             eevee,
             mess: BTreeMap::new(),
             balls: BTreeMap::new(),
@@ -901,19 +979,26 @@ impl App {
 
     fn page(&mut self, page: Page) -> io::Result<()> {
         self.journal_page = 0;
-        let at = self.panel.take().map(|panel| unsafe {
+        let at = self.panel.take().and_then(|panel| unsafe {
+            let window = panel.window.0;
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_RESTORE);
+            }
             let mut r: RECT = std::mem::zeroed();
-            GetWindowRect(panel.window.0, &mut r);
-            (r.left, r.top)
+            (GetWindowRect(window, &mut r) != 0).then_some((r.left, r.top))
         });
-        self.panel = Some(Panel::new(page, &self.session, self.eevee.is_some(), at)?);
+        self.panel = Some(Panel::new(page, &self.session, self.eevee_ready(), at)?);
         self.update_panel(Instant::now());
         Ok(())
     }
 
+    fn eevee_ready(&self) -> bool {
+        self.eevee.is_some() || self.session.content.hd.contains_key(EEVEE)
+    }
+
     /// Eevee without its local art uses Sprout only if fallback is enabled.
     fn portrait(&mut self, key: &str, fallback: bool, pose: Pose) -> Option<Portrait> {
-        if key == EEVEE {
+        if key == EEVEE && !self.session.content.hd.contains_key(EEVEE) {
             if let Some(eevee) = &self.eevee {
                 return Some(eevee.frame(pose, 0, 0).into());
             }
@@ -927,8 +1012,41 @@ impl App {
             &self.session.content,
             &self.session.store.root,
             &mut self.session.asset_notices,
+            !self.session.settings.model_species.contains(key),
         );
         Some(art.frame(pose, 0, 0).into())
+    }
+
+    /// Use the local card when available, otherwise take a frame from the idle clip.
+    fn card_portrait(&mut self, key: &str, fallback: bool) -> Option<Portrait> {
+        let cache_key = (key.to_owned(), fallback);
+        if let Some(pic) = self.cards.get(&cache_key) {
+            return pic.clone();
+        }
+        let pack = self.session.content.hd.get(key).cloned().or_else(|| {
+            self.session
+                .content
+                .species
+                .get(key)
+                .filter(|_| {
+                    !matches!(key, "sprout" | "bloom" | EEVEE) && !self.images.contains_key(key)
+                })
+                .filter(|s| !s.sprite.starts_with("companion_"))
+                .map(|s| self.session.store.root.join("packs").join(&s.sprite))
+        });
+        let pic = match pack {
+            Some(dir) => AnimationSet::portrait(&dir)
+                .ok()
+                .map(|frame| Portrait::from(&frame))
+                .or_else(|| {
+                    fallback
+                        .then(|| self.portrait("sprout", true, Pose::Idle))
+                        .flatten()
+                }),
+            None => self.portrait(key, fallback, Pose::Idle),
+        };
+        self.cards.insert(cache_key, pic.clone());
+        pic
     }
 
     fn diary_of_selected(&self) -> Vec<&crate::game::Entry> {
@@ -1154,7 +1272,7 @@ impl App {
             IMITATE_EEVEE => {
                 let id = self.selection()?;
                 let now = Instant::now();
-                self.session.imitate_eevee(id, self.eevee.is_some(), now)?;
+                self.session.imitate_eevee(id, self.eevee_ready(), now)?;
                 self.session.notice.clear();
                 self.update_panel(now);
             }
@@ -1360,6 +1478,38 @@ impl App {
                 self.session.notice = self
                     .session
                     .change(|world, content| world.cycle_display(pet, content))?;
+            }
+            SWITCH_STEPS => {
+                let id = self.selection()?;
+                let key = self.session.world.pet(id)?.species.clone();
+                let dir = self
+                    .session
+                    .content
+                    .hd
+                    .get(&key)
+                    .ok_or("没有对应的高清素材")?;
+                let use_pixel = self.session.settings.model_species.contains(&key);
+                let path = if use_pixel {
+                    dir.join("pixel")
+                } else {
+                    dir.clone()
+                };
+                let loaded = AnimationSet::load(&path).map_err(sys)?;
+                self.session
+                    .setting(|s| {
+                        if use_pixel {
+                            s.model_species.remove(&key);
+                        } else {
+                            s.model_species.insert(key.clone());
+                        }
+                    })
+                    .map_err(sys)?;
+                self.images.insert(key.clone(), loaded);
+                for animal in self.animals.values_mut().filter(|a| a.appearance == key) {
+                    animal.appearance.clear();
+                    animal.gait = Gait::default();
+                    animal.next_frame = Instant::now();
+                }
             }
             SCALE => self
                 .session
@@ -2181,12 +2331,34 @@ impl App {
         {
             let appearance = if self.session.is_imitating(id, now) {
                 (RESTORE_FORM, "恢复原形")
-            } else if self.eevee.is_some() {
+            } else if self.eevee_ready() {
                 (IMITATE_EEVEE, "变成伊布")
             } else {
                 (0, "变成伊布（缺少可用的伊布动画）")
             };
             items.insert(1, appearance);
+        }
+        if let Ok(pet) = self.session.world.pet(id) {
+            let pixel = !self.session.settings.model_species.contains(&pet.species);
+            if self
+                .session
+                .content
+                .hd
+                .get(&pet.species)
+                .is_some_and(|root| root.join("pixel/walk.plf").is_file())
+            {
+                items.insert(
+                    2,
+                    (
+                        SWITCH_STEPS,
+                        if pixel {
+                            "切换立体动作"
+                        } else {
+                            "切换八向像素动作"
+                        },
+                    ),
+                );
+            }
         }
         items
     }
@@ -2234,11 +2406,31 @@ impl App {
             } else {
                 species.clone()
             };
-            self.portrait(&key, true, pose)
+            if page != Page::House && self.session.content.hd.contains_key(&key) {
+                self.card_portrait(&key, true)
+            } else {
+                self.portrait(&key, true, pose)
+            }
         });
         let species_keys: Vec<String> = match page {
             Page::Adopt => adopt_species,
-            Page::Dex => self.session.content.species.keys().cloned().collect(),
+            Page::Dex => {
+                let pages = self
+                    .session
+                    .content
+                    .species
+                    .len()
+                    .div_ceil(views::DEX_PER_PAGE)
+                    .max(1);
+                self.session
+                    .content
+                    .dex_order()
+                    .into_iter()
+                    .skip(self.journal_page.min(pages - 1) * views::DEX_PER_PAGE)
+                    .take(views::DEX_PER_PAGE)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            }
             _ => Vec::new(),
         };
         let companion = if page == Page::House {
@@ -2252,12 +2444,7 @@ impl App {
         let portraits: BTreeMap<String, Option<Portrait>> = species_keys
             .iter()
             .filter(|key| key.as_str() != eggs::MYSTERY)
-            .map(|key| {
-                (
-                    key.clone(),
-                    self.portrait(key, page == Page::Adopt, Pose::Idle),
-                )
-            })
+            .map(|key| (key.clone(), self.card_portrait(key, page == Page::Adopt)))
             .collect();
         let world = &self.session.world;
         let content = &self.session.content;
@@ -2307,7 +2494,11 @@ impl App {
                             name: s.name.clone(),
                             portrait: portraits[key].clone(),
                             traits: [s.activity, s.sociability, s.appetite],
-                            source: s.source.clone(),
+                            source: if content.hd.contains_key(key) {
+                                "高清立绘 · 本地动画".into()
+                            } else {
+                                s.source.clone()
+                            },
                         }
                     })
                     .collect();
@@ -2379,7 +2570,7 @@ impl App {
                         " · 正在模仿伊布"
                     } else if species.is_some_and(|s| s.sprite.starts_with("companion_")) {
                         " · 代用外观"
-                    } else if species.is_none() || pet.species == EEVEE && self.eevee.is_none() {
+                    } else if species.is_none() || pet.species == EEVEE && !self.eevee_ready() {
                         " · 暂用露芽外观"
                     } else {
                         ""
@@ -2682,15 +2873,14 @@ impl App {
                 let pages = total.div_ceil(views::DEX_PER_PAGE).max(1);
                 let index = self.journal_page.min(pages - 1);
                 let cards: Vec<_> = content
-                    .species
-                    .iter()
-                    .enumerate()
+                    .dex_order()
+                    .into_iter()
                     .skip(index * views::DEX_PER_PAGE)
                     .take(views::DEX_PER_PAGE)
-                    .map(|(i, (key, species))| {
+                    .map(|(key, species)| {
                         let sighting = world.dex.get(key);
                         views::DexCard {
-                            number: i + 1,
+                            number: species.dex.map_or(0, usize::from),
                             name: if species.rare {
                                 format!("★ {}", species.name)
                             } else {
@@ -2741,8 +2931,8 @@ impl App {
                 };
                 let range = settings.range_label();
                 let mut summary = format!(
-                    "画面尺寸 {} 倍    活动范围 {}\r\n专注 {}    全屏免打扰 {}\r\n静音 {}    虚拟天气 {}\r\n桌面最多显示 {} 只    暂停动画 {}\r\n应用免打扰名单 · {}\r\n\r\n个人数据目录\r\n{}",
-                    settings.scale, range, on(settings.focus), on(settings.hide_fullscreen), on(settings.silent),
+                    "画面尺寸 {}    活动范围 {}\r\n专注 {}    全屏免打扰 {}\r\n静音 {}    虚拟天气 {}\r\n桌面最多显示 {} 只    暂停动画 {}\r\n应用免打扰名单 · {}\r\n\r\n个人数据目录\r\n{}",
+                    settings.size_label(), range, on(settings.focus), on(settings.hide_fullscreen), on(settings.silent),
                     on(settings.weather), settings.visible_pets, on(settings.paused), apps, self.session.store.root.display()
                 );
                 for line in &self.session.asset_notices {
@@ -2856,7 +3046,7 @@ impl App {
                     let on = |b: bool| if b { "开" } else { "关" };
                     for (id, label) in [
                         (THEME, format!("地区主题|{}", theme.name)),
-                        (SCALE, format!("画面尺寸|{} 倍", settings.scale)),
+                        (SCALE, format!("画面尺寸|{}", settings.size_label())),
                         (RANGE, format!("活动范围|{}", settings.range_label())),
                         (
                             VISIBLE,
@@ -2904,6 +3094,10 @@ impl App {
     fn sync_animals(&mut self, now: Instant) -> io::Result<()> {
         let foot = self.first_foot();
         let settings = &self.session.settings;
+        // Don't keep past evolutions resident.
+        self.images.retain(|key, _| {
+            key == EEVEE || self.session.world.pets.iter().any(|p| &p.species == key)
+        });
         // Keep the selected hatchling on screen without increasing the display limit.
         let selected = self
             .selected
@@ -3019,6 +3213,7 @@ impl App {
                         &self.session.content,
                         &self.session.store.root,
                         &mut self.session.asset_notices,
+                        !settings.model_species.contains(appearance),
                     )
                 });
             let effect = self.effect.as_ref().filter(|e| e.id() == pet.id);
@@ -3081,7 +3276,40 @@ impl App {
                     Pose::Walk
                 };
             }
-            let scale = if area.dpi >= 144 {
+            if pose == Pose::Walk
+                && animal.explorer.running()
+                && assets.has(Pose::Run)
+                && effect.is_none()
+                && animal.journey_started.is_none()
+            {
+                pose = Pose::Run;
+            }
+            let hd = self.session.content.hd.contains_key(appearance);
+            // Match the requested ~70px body on a standard 110px HD idle.
+            // Apply the same ratio to both axes, the anchor and the care props.
+            let pixel = hd && assets.pixel_art();
+            let hd_percent = if pixel {
+                match settings.scale {
+                    2 => 75,
+                    3 => 100,
+                    _ => 135,
+                }
+            } else if hd {
+                match settings.scale {
+                    2 => 48,
+                    3 => 60,
+                    _ => 100,
+                }
+            } else {
+                100
+            };
+            let scale = if hd {
+                if settings.scale == 4 {
+                    3
+                } else {
+                    2
+                }
+            } else if area.dpi >= 144 {
                 (settings.scale + 1).min(4)
             } else {
                 settings.scale
@@ -3096,6 +3324,8 @@ impl App {
                 }
                 _ => None,
             };
+            let zoom = scale;
+            let scale = if hd { 1 } else { zoom };
             let lit = bath_tick.map_or(u8::from(now < animal.feedback), |tick| 2 + tick);
             let direction = if bath_tick.is_some() {
                 0
@@ -3112,9 +3342,31 @@ impl App {
                 animal.evolution_until = Some(now + Duration::from_millis(1800));
                 animal.feedback = now + Duration::from_millis(1400);
             }
+            let stride_frame = if hd
+                && matches!(pose, Pose::Walk | Pose::Run)
+                && !settings.paused
+                && self.smoke.is_none()
+            {
+                Some(animal.gait.step(
+                    drawn_foot,
+                    if pixel {
+                        hd_percent * 3 / 5
+                    } else {
+                        hd_percent
+                    },
+                    pose == Pose::Run,
+                    assets.count(pose).0,
+                ))
+            } else {
+                animal.gait = Gait::default();
+                None
+            };
             let change = animal.pose != pose
+                || stride_frame.is_some_and(|i| animal.frame != i)
                 || appearance_changed
-                || animal.size != scale
+                || animal.size != zoom
+                || animal.hd_percent != hd_percent
+                || animal.painted_direction != direction
                 || animal.painted_feedback != lit
                 || !animal.visible;
             let frame_due = now >= animal.next_frame
@@ -3128,25 +3380,36 @@ impl App {
             );
             if change || frame_due {
                 let (count, _) = assets.count(pose);
-                if animal.pose != pose || appearance_changed {
+                if let Some(i) = stride_frame {
+                    animal.frame = i;
+                } else if animal.pose != pose || appearance_changed {
                     animal.frame = 0;
                 } else if frame_due {
                     animal.frame = (animal.frame + 1) % count;
                 }
-                let frame = assets.frame(pose, direction, animal.frame);
+                let source = assets.frame(pose, direction, animal.frame);
+                animal.hd_percent = hd_percent;
+                animal.scaled = (hd_percent != 100).then(|| {
+                    if pixel {
+                        source.resize_pixel(hd_percent)
+                    } else {
+                        source.resize_hd(hd_percent)
+                    }
+                });
+                let frame = animal.scaled.as_ref().unwrap_or(source);
                 let point = frame.position(drawn_foot, scale, work);
                 let bathing = bath_tick.map(|tick| {
-                    let mut result = bath::render(frame, tick, settings.herbal);
+                    let mut result = bath::render(frame, tick, settings.herbal, zoom / scale);
                     if let Some(Effect::Bath {
                         manual: Some(scrub),
                         ..
                     }) = effect
                     {
-                        scrub.decorate(&mut result, scale, tick);
+                        scrub.decorate(&mut result, zoom, tick, zoom / scale);
                     }
                     result
                 });
-                let point = bath::window_origin(point, scale, bathing.is_some());
+                let point = bath::window_origin(point, zoom, bathing.is_some());
                 let drawn = bathing.as_ref().unwrap_or(frame);
                 let pixels = drawn.draw(scale, lit == 1);
                 animal.layer.submit(
@@ -3163,29 +3426,46 @@ impl App {
                     } else {
                         1
                     };
+                    let interval = if stride_frame.is_some() {
+                        Duration::from_millis(300)
+                    } else {
+                        Duration::from_millis((u64::from(frame.millis) / speed).max(1))
+                    };
                     animal.next_frame =
-                        now + Duration::from_millis(u64::from(frame.millis) / speed);
+                        if animal.pose != pose || appearance_changed || !animal.visible {
+                            now + interval
+                        } else {
+                            next_tick(animal.next_frame, now, interval)
+                        };
                 }
                 animal.pose = pose;
-                animal.size = scale;
+                animal.size = zoom;
+                animal.painted_direction = direction;
                 if appearance_changed {
                     appearance.clone_into(&mut animal.appearance);
                 }
                 animal.painted_feedback = lit;
             } else {
-                let frame = assets.frame(pose, direction, animal.frame);
+                let frame = animal
+                    .scaled
+                    .as_ref()
+                    .unwrap_or_else(|| assets.frame(pose, direction, animal.frame));
                 let point = frame.position(drawn_foot, scale, work);
-                let point = bath::window_origin(point, scale, bath_tick.is_some());
+                let point = bath::window_origin(point, zoom, bath_tick.is_some());
                 if point != animal.top_left {
                     animal.layer.relocate(point.0, point.1)?;
                     animal.top_left = point;
                 }
             }
-            let frame = assets.frame(pose, direction, animal.frame);
+            let frame = animal
+                .scaled
+                .as_ref()
+                .unwrap_or_else(|| assets.frame(pose, direction, animal.frame));
             let (left, top, right, bottom) = frame.visible_bounds;
+            let base = bath::window_origin((0, 0), zoom, bath_tick.is_some());
             animal.body = paint::rect(
-                animal.top_left.0 + left * scale,
-                animal.top_left.1 + top * scale,
+                animal.top_left.0 - base.0 + left * scale,
+                animal.top_left.1 - base.1 + top * scale,
                 (right - left) * scale,
                 (bottom - top) * scale,
             );
@@ -3194,7 +3474,7 @@ impl App {
                 Some(Effect::Bath {
                     manual: Some(scrub),
                     ..
-                }) => Some((Icon::Bath, scrub.step(now, scale).1)),
+                }) => Some((Icon::Bath, scrub.step(now, zoom).1)),
                 Some(Effect::Feeding {
                     placement: Some(_), ..
                 }) => Some((Icon::Bowl, "拖动食物")),
@@ -3404,23 +3684,8 @@ impl App {
                             .change(|w, c| w.forage(*id, c))
                             .map_err(io::Error::other)?;
                     }
-                    let dx = animal.foot.0 - before.0;
-                    let dy = animal.foot.1 - before.1;
-                    let direction = match (dx.signum(), dy.signum()) {
-                        (0, 0) => animal.direction,
-                        (0, 1) => 0,
-                        (-1, 1) => 7,
-                        (-1, 0) => 6,
-                        (-1, -1) => 5,
-                        (0, -1) => 4,
-                        (1, -1) => 3,
-                        (1, 0) => 2,
-                        _ => 1,
-                    };
-                    if direction != animal.direction {
-                        animal.direction = direction;
-                        animal.next_frame = now;
-                    }
+                    let (dx, dy) = animal.explorer.heading_vector();
+                    animal.direction = heading(dx, dy, animal.direction);
                     continue;
                 }
             } else {
@@ -3433,7 +3698,7 @@ impl App {
                     placement: None,
                     ..
                 }) => {
-                    animal.foot.1 += (target.1 - animal.foot.1).clamp(-4, 4);
+                    animal.foot.1 += (target.1 - animal.foot.1).clamp(-2, 2);
                     target.0 - animal.foot.0
                 }
                 Some(_) => 0,
@@ -3457,11 +3722,8 @@ impl App {
             };
             if step != 0 {
                 let direction = if step > 0 { 2 } else { 6 };
-                if animal.direction != direction {
-                    animal.direction = direction;
-                    animal.next_frame = now;
-                }
-                animal.foot.0 += step.clamp(-4, 4);
+                animal.direction = direction;
+                animal.foot.0 += step.clamp(-2, 2);
             }
         }
         Ok(())
@@ -3471,6 +3733,67 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_icons_match_windows_metrics() -> io::Result<()> {
+        for dpi in [96, 144, 192] {
+            for metric in [SM_CXSMICON, SM_CXICON] {
+                let icon = app_icon(metric, dpi)?;
+                unsafe {
+                    let mut info: ICONINFO = std::mem::zeroed();
+                    checked(GetIconInfo(icon, &mut info) != 0)?;
+                    let mut bitmap: BITMAP = std::mem::zeroed();
+                    let bytes = GetObjectW(
+                        info.hbmColor,
+                        std::mem::size_of::<BITMAP>() as i32,
+                        (&mut bitmap as *mut BITMAP).cast(),
+                    );
+                    DeleteObject(info.hbmColor);
+                    DeleteObject(info.hbmMask);
+                    assert_ne!(bytes, 0);
+                    let size = GetSystemMetricsForDpi(metric, dpi);
+                    assert_eq!((bitmap.bmWidth, bitmap.bmHeight), (size, size));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stride_matches_distance_on_both_axes() {
+        let mut vertical = Gait::default();
+        let mut horizontal = Gait::default();
+        for i in 0..90 {
+            let frame = vertical.step((90, 100 - i), 63, false, 32);
+            assert_eq!(frame, horizontal.step((i, 45), 63, false, 32));
+            assert_eq!(frame, vertical.step((90, 100 - i), 63, false, 32));
+        }
+        assert_eq!(vertical.step((90, 11), 63, true, 20), 0);
+    }
+
+    #[test]
+    fn pacing_avoids_drift_and_rebases_after_stalls() {
+        let start = Instant::now();
+        let period = Duration::from_millis(34);
+        assert_eq!(
+            next_tick(start, start + Duration::from_millis(6), period),
+            start + period
+        );
+        let late = start + Duration::from_secs(5);
+        assert_eq!(next_tick(start, late, period), late + period);
+    }
+
+    #[test]
+    fn tiny_cross_axis_steps_do_not_flip_the_view() {
+        let mut facing = 2;
+        for dy in [0, 1, 0, -1, 2, 1] {
+            facing = heading(4, dy, facing);
+            assert_eq!(facing, 2);
+        }
+        assert_eq!(heading(3, -3, facing), 3);
+        assert_eq!(heading(0, 0, 3), 3);
+        assert_eq!(heading(-4, 0, 3), 6);
+    }
 
     fn windows_are_exploration_targets(app: &mut App, id: u64) -> io::Result<()> {
         let area = work_area(app.animals[&id].foot).work;
@@ -3515,7 +3838,16 @@ mod tests {
         let (now, old) =
             landed.expect("a roaming pet must discover a real window and rest on its ledge");
         checked(unsafe { MoveWindow(fixture.0, x + 17, y + 29, 400, 200, 0) } != 0)?;
-        app.motion(now + Duration::from_millis(400))?;
+        let mut prev = old;
+        for tick in 0..10 {
+            app.motion(now + Duration::from_millis(400 + tick * 17))?;
+            let next = app.animals[&id].foot;
+            assert!(
+                (next.1 - prev.1).abs() <= 11,
+                "moving the window should not warp a pet"
+            );
+            prev = next;
+        }
         assert_eq!(app.animals[&id].foot, (old.0 + 17, old.1 + 29));
         unsafe {
             ShowWindow(fixture.0, SW_HIDE);
@@ -3531,8 +3863,8 @@ mod tests {
         assert!(
             matches!(app.effect,Some(Effect::Feeding{id:who,care:Care::Feed(Food::Kibble),..}) if who==id)
         );
-        for tick in 0..100 {
-            let time = now + Duration::from_secs(1) + Duration::from_millis(tick * 33);
+        for tick in 0..200 {
+            let time = now + Duration::from_secs(1) + Duration::from_millis(tick * 17);
             app.motion(time)?;
             app.advance_effect(time)?;
         }
@@ -3578,7 +3910,7 @@ mod tests {
         animal.target = Some(right);
         let now = Instant::now();
         for endpoint in [left, right] {
-            for _ in 0..(right - left + 3) / 4 {
+            for _ in 0..(right - left + 1) / 2 {
                 app.motion(now)?;
             }
             assert_eq!(
@@ -3611,6 +3943,26 @@ mod tests {
         assert!(panel.view.head.portrait.is_some());
         for button in views::buttons(Page::Status, true) {
             assert!(!unsafe { GetDlgItem(panel.window.0, button.id as i32) }.is_null());
+        }
+        for command in [STATUS, SETTINGS] {
+            app.command(command)?;
+            let window = app.panel.as_ref().unwrap().window.0;
+            let mut before: RECT = unsafe { std::mem::zeroed() };
+            unsafe {
+                assert_ne!(GetWindowRect(window, &mut before), 0);
+                SendMessageW(window, WM_SYSCOMMAND, SC_MINIMIZE as WPARAM, 0);
+                assert_ne!(IsIconic(window), 0);
+            }
+            app.command(STATUS)?;
+            let panel = app.panel.as_ref().unwrap();
+            let mut after: RECT = unsafe { std::mem::zeroed() };
+            assert_eq!(panel.page, Page::Status);
+            unsafe {
+                assert_ne!(IsWindowVisible(panel.window.0), 0);
+                assert_eq!(IsIconic(panel.window.0), 0);
+                assert_ne!(GetWindowRect(panel.window.0, &mut after), 0);
+            }
+            assert_eq!((after.left, after.top), (before.left, before.top));
         }
         every_page_paints_in_every_theme(&mut app)?;
         app.command(BAG)?;
@@ -3846,7 +4198,7 @@ mod tests {
             })
         ));
         app.position_food(t, (foot.0 + 25, foot.1 - 110), false, false)?;
-        for _ in 0..30 {
+        for _ in 0..60 {
             app.motion(t)?;
             app.advance_effect(t)?;
         }
@@ -4110,6 +4462,38 @@ impl Drop for App {
     }
 }
 
+// Schedule from the previous deadline so a slightly late wakeup does not
+// slow down every subsequent frame. Rebase after a stall instead of bursting.
+fn next_tick(previous: Instant, now: Instant, interval: Duration) -> Instant {
+    let next = previous + interval;
+    if next <= now {
+        now + interval
+    } else {
+        next
+    }
+}
+
+fn heading(dx: i32, dy: i32, previous: usize) -> usize {
+    if dx == 0 && dy == 0 {
+        return previous;
+    }
+    let (x, y) = (dx.abs(), dy.abs());
+    // Rounding small diagonal steps can yield alternating (4,0) and (4,1).
+    // Leave a dead band on either side of a diagonal so the view stays stable.
+    if y * 5 <= x * if matches!(previous, 2 | 6) { 3 } else { 1 } {
+        return if dx > 0 { 2 } else { 6 };
+    }
+    if x * 5 <= y * if matches!(previous, 0 | 4) { 3 } else { 1 } {
+        return if dy > 0 { 0 } else { 4 };
+    }
+    match (dx > 0, dy > 0) {
+        (true, true) => 1,
+        (true, false) => 3,
+        (false, false) => 5,
+        (false, true) => 7,
+    }
+}
+
 pub(crate) fn run(root: &Path, smoke: Option<(Smoke, u64)>) -> io::Result<()> {
     let store = match Store::open(root) {
         Ok(store) => store,
@@ -4131,11 +4515,12 @@ pub(crate) fn run(root: &Path, smoke: Option<(Smoke, u64)>) -> io::Result<()> {
     if smoke.is_some() {
         // Bench mode keeps a synthetic pet in its own directory and desktop.
         session.world = World::new(storage::now());
-        let species = if AnimationSet::load(&eevee_dir).is_ok() {
-            EEVEE
-        } else {
-            "sprout"
-        };
+        let species =
+            if session.content.hd.contains_key(EEVEE) || AnimationSet::load(&eevee_dir).is_ok() {
+                EEVEE
+            } else {
+                "sprout"
+            };
         session
             .world
             .adopt("Benchmark", species, &session.content)
@@ -4165,6 +4550,7 @@ pub(crate) fn run(root: &Path, smoke: Option<(Smoke, u64)>) -> io::Result<()> {
     let mut next_window = start;
     let mut next_save = start + Duration::from_secs(75);
     let mut clock = (start, storage::now());
+    let timer = FrameTimer::new();
     let mut last_pointer_active = false;
     while !app.quit {
         if end.is_some_and(|end| Instant::now() >= end) {
@@ -4238,16 +4624,9 @@ pub(crate) fn run(root: &Path, smoke: Option<(Smoke, u64)>) -> io::Result<()> {
         let moved = now >= next_motion && (pointer_active || now >= next_window);
         if moved {
             app.motion(now)?;
-            next_motion = now + Duration::from_millis(33);
+            next_motion = next_tick(next_motion, now, Duration::from_micros(16_667));
         }
         app.advance_effect(now)?;
-        let frame = app
-            .animals
-            .values()
-            .filter(|a| a.visible)
-            .flat_map(|a| [a.next_frame, a.feedback])
-            .filter(|d| *d > now)
-            .min();
         let needs_frame = app.animals.values().any(|a| {
             a.visible
                 && (matches!(a.painted_feedback, 1) && a.feedback <= now
@@ -4257,7 +4636,10 @@ pub(crate) fn run(root: &Path, smoke: Option<(Smoke, u64)>) -> io::Result<()> {
         });
         if moved || now >= next_window || needs_frame {
             app.sync_animals(now)?;
-            next_window = now + Duration::from_millis(300);
+            // Frequent idle frames must not postpone the next exploration check.
+            if moved || now >= next_window {
+                next_window = now + Duration::from_millis(300);
+            }
         }
         if now >= next_save && smoke.is_none() {
             app.session.store.save(&app.session.world)?;
@@ -4284,6 +4666,15 @@ pub(crate) fn run(root: &Path, smoke: Option<(Smoke, u64)>) -> io::Result<()> {
         if smoke.is_none() {
             deadline = deadline.min(next_save);
         }
+        // sync_animals sets the NEXT frame deadline. Reading it before painting
+        // can send an idle or sleeping animal to sleep until the 300 ms poll.
+        let frame = app
+            .animals
+            .values()
+            .filter(|a| a.visible)
+            .flat_map(|a| [a.next_frame, a.feedback])
+            .filter(|d| *d > now)
+            .min();
         if let Some(frame) = frame {
             deadline = deadline.min(frame);
         }
@@ -4299,12 +4690,7 @@ pub(crate) fn run(root: &Path, smoke: Option<(Smoke, u64)>) -> io::Result<()> {
         if let Some(end) = end {
             deadline = deadline.min(end);
         }
-        if !pump(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .clamp(1, 1000) as u32,
-        )? {
+        if !timer.pump_until(deadline)? {
             break;
         }
     }
@@ -4371,11 +4757,12 @@ pub(crate) fn preview(out: &Path) -> io::Result<()> {
         }
         let mut session = Session::open(Store::open(&data)?)?;
         session.world = World::new(start);
-        let first = if AnimationSet::load(&eevee_dir).is_ok() {
-            EEVEE
-        } else {
-            "sprout"
-        };
+        let first =
+            if session.content.hd.contains_key(EEVEE) || AnimationSet::load(&eevee_dir).is_ok() {
+                EEVEE
+            } else {
+                "sprout"
+            };
         let (content, world) = (&session.content, &mut session.world);
         let pet = world
             .adopt("毛毛", first, content)

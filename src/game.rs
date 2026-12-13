@@ -37,7 +37,8 @@ impl Activity {
         match self {
             Self::Idle => Pose::Idle,
             Self::Walk => Pose::Walk,
-            Self::Groom | Self::Drink => Pose::Eat,
+            Self::Groom => Pose::Groom,
+            Self::Drink => Pose::Eat,
             Self::Play => Pose::Hop,
             Self::Rest | Self::Home => Pose::Idle,
             Self::Sleep => Pose::Sleep,
@@ -685,9 +686,19 @@ impl World {
             return Err("没有可用的成长物品，先检查库存和收藏保护。".into());
         }
         let item = content.items.get(key).ok_or("找不到物品。")?;
-        let message = if let Some(rule) = &item.stone {
+        let evolves_someone = content.species.values().any(|s| s.stones.contains_key(key));
+        let message = if let Some(into) = content.stone_target(&pet.species, key) {
+            let target = content
+                .species
+                .get(into)
+                .ok_or("请先安装对应进化形态的本地资源包。")?;
+            let into = into.to_owned();
+            let target = target.name.clone();
+            self.change_form(id, &into, content);
+            format!("{name}用{}进化成了{target}。", item.name)
+        } else if let Some(rule) = &item.stone {
             if pet.species != "eevee" {
-                return Err("这块进化石需要交给伊布。".into());
+                return Err(format!("{}对{name}没有反应。", item.name));
             }
             rule.check(pet, self.cursor, content.utc_offset)?;
             let target = content
@@ -698,7 +709,11 @@ impl World {
             format!("{name}用{}进化成了{}。", item.name, target.name)
         } else {
             if item.growth == 0 {
-                return Err("这件物品不能用于成长。".into());
+                return Err(if evolves_someone {
+                    format!("{}对{name}没有反应。", item.name)
+                } else {
+                    "这件物品不能用于成长。".into()
+                });
             }
             let before: Vec<_> = Route::all().filter(|r| r.accessible(pet)).collect();
             let experience = pet
