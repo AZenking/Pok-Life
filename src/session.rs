@@ -175,8 +175,12 @@ impl Session {
             if critical || offline {
                 self.store.save(&updated)?;
             }
-            if self.world.trip.as_ref().map(|trip| trip.id)
-                != updated.trip.as_ref().map(|trip| trip.id)
+            if self.world.trips.len() != updated.trips.len()
+                || self
+                    .world
+                    .trips
+                    .iter()
+                    .any(|t| !updated.trips.iter().any(|other| other.id == t.id))
             {
                 self.notice.clear();
             }

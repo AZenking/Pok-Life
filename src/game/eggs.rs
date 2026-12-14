@@ -145,10 +145,10 @@ mod tests {
         let c = Content::default();
         let mut w = World::new(100000);
         let id = w.adopt("伙伴", "sprout", &c).unwrap();
-        w.pack_meal("berry", &c).unwrap();
+        w.pack_meal(id, "berry", &c).unwrap();
         w.invite(id).unwrap();
         w.advance(100060, &c, false, false, 30, None);
-        let mut trip = w.trip.take().unwrap();
+        let mut trip = w.trips.pop().unwrap();
         let mut hits = 0;
         for seed in 0..10000 {
             let mut run = w.clone();

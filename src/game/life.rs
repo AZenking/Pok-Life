@@ -362,11 +362,7 @@ impl World {
     }
 
     pub fn wants_company(&self, a: u64, b: u64) -> Option<Together> {
-        if a == b
-            || (self.packed.is_some() && self.cursor >= self.next_trip)
-            || !self.ready_to_greet(a)
-            || !self.ready_to_greet(b)
-        {
+        if a == b || !self.ready_to_greet(a) || !self.ready_to_greet(b) {
             return None;
         }
         let key = format!("{}:{}", a.min(b), a.max(b));
@@ -375,7 +371,8 @@ impl World {
         }
         let (p, q) = (self.pet(a).ok()?, self.pet(b).ok()?);
         if [p, q].iter().any(|pet| {
-            pet.stats.health < 45.
+            (pet.bag.is_some() && self.cursor >= pet.next_trip)
+                || pet.stats.health < 45.
                 || pet.stats.satiety < 40.
                 || (pet.memory.last_social != 0 && self.cursor - pet.memory.last_social < 300)
         }) {

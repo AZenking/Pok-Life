@@ -91,7 +91,7 @@ impl World {
             let improved = !first && f.grade > entry.best;
             entry.total = entry.total.saturating_add(f.count);
             entry.best = entry.best.max(f.grade);
-            let room = 1_000_000u32.saturating_sub(self.quantity(&f.key));
+            let room = 1_000_000u32.saturating_sub(self.quantity(&f.key) + self.reserved(&f.key));
             let count = f.count.min(room);
             self.receive(&f.key, count, trip.destination.name(), trip.returns);
             let mark = if first {

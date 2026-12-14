@@ -10,7 +10,7 @@ const MAX_PETS: usize = 8;
 const MAX_MESS: usize = 5;
 #[cfg(any(windows, test))]
 const MAX_NOTES: usize = 400;
-pub(crate) const SAVE_VERSION: u32 = 9;
+pub(crate) const SAVE_VERSION: u32 = 10;
 pub(crate) mod eggs;
 mod life;
 mod outings;
@@ -121,6 +121,9 @@ pub(crate) struct Pet {
     pub experience: u32,
     #[serde(default)]
     pub journeys: u32,
+    pub bag: Option<TravelBag>,
+    #[serde(default)]
+    pub next_trip: i64,
     #[serde(default)]
     pub memory: Memory,
     pub response: String,
@@ -128,6 +131,13 @@ pub(crate) struct Pet {
 
 #[cfg(any(windows, test))]
 impl Pet {
+    pub fn reserved(&self, key: &str) -> u32 {
+        self.bag
+            .as_ref()
+            .filter(|b| b.food == key)
+            .map_or(0, |b| b.portions.into())
+    }
+
     fn fit_to_travel(&self) -> Result<(), String> {
         if matches!(
             self.activity,
@@ -168,6 +178,14 @@ pub(crate) struct Entry {
     pub postcard: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TravelBag {
+    pub food: String,
+    pub portions: u8,
+    pub ready_at: i64,
+    pub invited: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,15 +301,8 @@ pub(crate) struct World {
     pub discoveries: BTreeMap<String, Discovery>,
     pub mess: Vec<u64>,
     pub environmental_cleanliness: u8,
-    pub packed: Option<String>,
-    #[serde(default = "one_meal")]
-    pub portions: u8,
     #[serde(default)]
     pub specimens: BTreeMap<String, Specimen>,
-    #[serde(default)]
-    pub invited: Option<u64>,
-    #[serde(default)]
-    pub ready_at: i64,
     #[serde(default)]
     pub visited: BTreeSet<Route>,
     #[serde(default)]
@@ -302,8 +313,7 @@ pub(crate) struct World {
     pub plant_day: Option<i64>,
     #[serde(default)]
     pub quarrels: BTreeSet<String>,
-    pub trip: Option<Trip>,
-    pub next_trip: i64,
+    pub trips: Vec<Trip>,
     pub diary: Vec<Entry>,
     pub dex: BTreeMap<String, Dex>,
     pub relationships: BTreeMap<String, u8>,
@@ -361,18 +371,13 @@ impl World {
             discoveries: BTreeMap::new(),
             mess: Vec::new(),
             environmental_cleanliness: 100,
-            packed: None,
-            portions: 1,
             specimens: BTreeMap::new(),
-            invited: None,
-            ready_at: 0,
             visited: BTreeSet::new(),
             wall: [None; 2],
             furniture_flipped: false,
             plant_day: None,
             quarrels: BTreeSet::new(),
-            trip: None,
-            next_trip: now,
+            trips: Vec::new(),
             diary: Vec::new(),
             dex: BTreeMap::new(),
             relationships: BTreeMap::new(),
@@ -438,6 +443,8 @@ impl World {
             until: self.cursor + 2,
             last_pet: 0,
             last_greeting: None,
+            bag: None,
+            next_trip: 0,
             memory: Memory::default(),
             response: if species == "ditto" {
                 format!("{name} 已加入你的桌面。")
@@ -462,8 +469,12 @@ impl World {
         Ok(id)
     }
 
+    pub fn journey(&self, id: u64) -> Option<&Trip> {
+        self.trips.iter().find(|t| t.party.contains(&id))
+    }
+
     pub fn away(&self, id: u64) -> bool {
-        self.trip.as_ref().is_some_and(|t| t.party.contains(&id))
+        self.journey(id).is_some()
     }
 
     pub fn arrival(&self, id: u64, action: Care, content: &Content) -> Result<(), String> {
@@ -864,8 +875,7 @@ impl World {
 
     pub fn can_forage(&self, content: &Content) -> bool {
         self.quantity("berry") == 0
-            && self.packed.is_none()
-            && self.trip.is_none()
+            && self.pets.iter().all(|p| p.bag.is_none())
             && self.last_forage.is_none_or(|prev| {
                 crate::clock::day(prev, content.utc_offset)
                     < crate::clock::day(self.cursor, content.utc_offset)
@@ -979,74 +989,85 @@ impl World {
     }
 
     pub fn reserved(&self, key: &str) -> u32 {
-        if self.packed.as_deref() == Some(key) {
-            self.portions.into()
-        } else {
-            0
-        }
+        self.pets.iter().map(|p| p.reserved(key)).sum()
     }
 
-    pub fn pack_meal(&mut self, key: &str, content: &Content) -> Result<String, String> {
-        self.pack_portions(key, 1, content)
+    fn traveler_mut(&mut self, id: u64) -> Result<&mut Pet, String> {
+        if self.away(id) {
+            return Err("它已经在旅途中。".into());
+        }
+        self.pets
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "找不到这只宠物。".into())
+    }
+
+    pub fn pack_meal(&mut self, id: u64, key: &str, content: &Content) -> Result<String, String> {
+        self.pack_portions(id, key, 1, content)
     }
 
     pub fn pack_portions(
         &mut self,
+        id: u64,
         key: &str,
         count: u8,
         content: &Content,
     ) -> Result<String, String> {
-        if self.trip.is_some() {
-            return Err("旅行归来后才能整理行囊。".into());
-        }
+        let pet = self.pet(id)?;
         if !(1..=MAX_MEALS).contains(&count)
             || !content.items.get(key).is_some_and(|i| i.travel)
-            || self.available(key) + self.reserved(key) < u32::from(count)
+            || self.available(key) + pet.reserved(key) < u32::from(count)
         {
             return Err("这份旅行食物不够，可以先备餐。".into());
         }
-        if self.packed.is_some() {
-            self.unpack()?;
+        let ready_at = self.cursor + 5 + (mix(id.rotate_left(19) ^ self.cursor as u64) % 24) as i64;
+        let pet = self.traveler_mut(id)?;
+        let message = format!(
+            "给{}装好{} ×{count}，等它自己出发。",
+            pet.name, content.items[key].name
+        );
+        let old = pet.bag.replace(TravelBag {
+            food: key.into(),
+            portions: count,
+            ready_at,
+            invited: false,
+        });
+        if let Some(previous) = old {
+            *self.inventory.entry(previous.food).or_default() += u32::from(previous.portions);
         }
         *self.inventory.get_mut(key).expect("available meal") -= u32::from(count);
-        self.packed = Some(key.into());
-        self.portions = count;
-        self.invited = None;
-        self.ready_at = self.cursor + 5 + (mix(self.serial ^ self.cursor as u64) % 24) as i64;
-        Ok(format!(
-            "装好{} ×{count}，等伙伴出发，也可以送它出门。",
-            content.items[key].name
-        ))
+        Ok(message)
     }
 
-    pub fn unpack(&mut self) -> Result<String, String> {
-        let key = self.packed.take().ok_or("行囊是空的。")?;
-        *self.inventory.entry(key).or_default() += u32::from(self.portions);
-        self.portions = 1;
-        self.invited = None;
-        self.ready_at = 0;
+    pub fn unpack(&mut self, id: u64) -> Result<String, String> {
+        let bag = self.traveler_mut(id)?.bag.take().ok_or("行囊是空的。")?;
+        *self.inventory.entry(bag.food).or_default() += u32::from(bag.portions);
         Ok("已撤回行囊，食物已放回背包。".into())
     }
 
+    pub fn wait_to_travel(&mut self, id: u64) -> Result<String, String> {
+        let bag = self.traveler_mut(id)?.bag.as_mut().ok_or("行囊是空的。")?;
+        bag.invited = false;
+        Ok("行囊已备好，等它自己出发。".into())
+    }
+
     pub fn invite(&mut self, id: u64) -> Result<String, String> {
-        if self.trip.is_some() {
-            return Err("已有伙伴在旅途中。".into());
-        }
-        if self.packed.is_none() {
+        let now = self.cursor;
+        let pet = self.traveler_mut(id)?;
+        if pet.bag.is_none() {
             return Err("先给它装一份旅行食物。".into());
         }
-        if self.cursor < self.next_trip {
+        if now < pet.next_trip {
             return Err("刚从旅途回来，还想休息一会儿。".into());
         }
-        let pet = self.pet(id)?;
         pet.fit_to_travel()?;
-        if self.invited == Some(id) {
+        let bag = pet.bag.as_mut().unwrap();
+        if bag.invited {
             return Ok("它正在整理行囊。".into());
         }
-        let message = format!("{}正整理行囊，准备出发。", pet.name);
-        self.invited = Some(id);
-        self.ready_at = self.cursor + 2 + (mix(id ^ self.cursor as u64) % 5) as i64;
-        Ok(message)
+        bag.invited = true;
+        bag.ready_at = now + 2 + (mix(id ^ now as u64) % 5) as i64;
+        Ok(format!("{}正整理行囊，准备出发。", pet.name))
     }
 
     fn choose_route(&self, seed: u64, party: &[u64], wildlife_bias: u8) -> Route {
@@ -1144,7 +1165,7 @@ impl World {
         let was = self.cursor;
         let elapsed = (to - was).min(OFFLINE_LIMIT);
         self.cursor = to;
-        let mut critical = self.settle_trip(to, content);
+        let mut critical = self.settle_trips(to, content);
         let rates = &content.rates;
         let hour = crate::clock::civil(to, content.utc_offset).3 as usize;
         let wet = weather && self.raining();
@@ -1195,10 +1216,7 @@ impl World {
             stats.bowel = (stats.bowel + rates.bowel * hours).min(100.0);
             stats.social = (stats.social + rates.social * hours).min(100.0);
             pet.emotion *= 0.5_f64.powf(elapsed as f64 / 900.0);
-            let away = self
-                .trip
-                .as_ref()
-                .is_some_and(|t| t.party.contains(&pet.id));
+            let away = self.trips.iter().any(|t| t.party.contains(&pet.id));
             if stats.bowel >= 73.0 && !away {
                 stats.bowel -= 53.0;
                 deposits += 1;
@@ -1222,10 +1240,8 @@ impl World {
                 pet.until = to + 30;
                 pet.response = "觉得困了，睡一会儿。".into();
             } else {
-                let preparing = self.packed.is_some()
-                    && to >= self.next_trip
-                    && self.invited.is_none_or(|id| id == pet.id)
-                    && pet.fit_to_travel().is_ok();
+                let preparing =
+                    pet.bag.is_some() && to >= pet.next_trip && pet.fit_to_travel().is_ok();
                 if !offline && !preparing {
                     if let Some(kind) = pet.daily_activity(to, hour, wet) {
                         events.push((pet.id, kind));
@@ -1291,95 +1307,156 @@ impl World {
             critical = true;
         }
         self.environmental_cleanliness = (100 - self.mess.len() * 12) as u8;
-        if !offline
-            && self.trip.is_none()
-            && self.packed.is_some()
-            && to >= self.next_trip.max(self.ready_at)
-        {
-            let mut party: Vec<u64> = self
-                .pets
-                .iter()
-                .filter(|p| {
-                    Some(p.id) != busy
-                        && p.fit_to_travel().is_ok()
-                        && match self.invited {
-                            Some(id) => p.id == id,
-                            None => {
-                                mix(to as u64 ^ p.id) % 100
-                                    < ((f64::from(p.active) + f64::from(p.curiosity())) / 2.
-                                        + f64::from(p.independence()) * 0.16
-                                        + p.emotion * 0.12)
-                                        .clamp(5., 95.) as u64
-                            }
-                        }
-                })
-                .map(|p| p.id)
-                .collect();
-            // Rotate the lead across all willing pets, not just the first two slots.
-            party.sort_by_key(|id| mix(id.rotate_left(19) ^ to as u64));
-            if let Some(&lead) = party.first() {
-                party.retain(|&id| {
-                    id == lead
-                        || !self
-                            .quarrels
-                            .contains(&format!("{}:{}", lead.min(id), lead.max(id)))
-                });
-                party.truncate(2);
-                let id = self.id();
-                let seed = mix(id ^ to as u64);
-                let supply = self.packed.take().expect("trip requires food");
-                let food = content.items.get(&supply);
-                let bias = food.map_or(0, |i| i.wildlife_bias);
-                let destination = self.choose_route(seed, &party, bias);
-                let meals = std::mem::replace(&mut self.portions, 1);
-                let duration = (travel_secs * (1 + i64::from(meals)) / 2
-                    * (75
-                        + (mix(seed ^ 73) % 51) as i64
-                        + food.map_or(0, |i| i64::from(i.duration_bonus)))
-                    / 100)
-                    .max(3);
-                let invited_by_player = self.invited.take().is_some();
-                let rainy = weather && rain_event(seed);
-                let seed = if bias > 0 && destination.encounter(seed, rainy).species.is_none() {
-                    mix(seed ^ 319)
-                } else {
-                    seed
-                };
-                self.ready_at = 0;
-                let encounter = destination.encounter(seed, rainy).clone();
-                let haul = outings::draw(seed, meals, party.len() == 2, &encounter.reward);
-                self.trip = Some(Trip {
-                    id,
-                    destination,
-                    supply,
-                    invited_by_player,
-                    notes_written: 0,
-                    meals,
-                    haul: Some(haul),
-                    drawn: Some(encounter),
-                    party,
-                    departed: to,
-                    returns: to + duration,
-                    seed,
-                    rainy,
-                    observed: false,
-                });
-                self.settle_trip(to, content);
-                critical = true;
-            }
+        if !offline {
+            critical |= self.start_trips(content, weather, travel_secs, busy);
         }
         critical
     }
 
-    fn settle_trip(&mut self, now: i64, content: &Content) -> bool {
-        let Some(active) = self.trip.as_ref() else {
-            return false;
-        };
-        let due = active.stage(now) + 1;
-        if active.notes_written >= due && now < active.returns {
+    fn start_trips(
+        &mut self,
+        content: &Content,
+        weather: bool,
+        travel_secs: i64,
+        busy: Option<u64>,
+    ) -> bool {
+        let to = self.cursor;
+        let eligible =
+            |p: &Pet| Some(p.id) != busy && to >= p.next_trip && p.fit_to_travel().is_ok();
+        let mut leads: Vec<_> = self
+            .pets
+            .iter()
+            .filter(|p| {
+                p.bag.as_ref().is_some_and(|b| {
+                    b.ready_at <= to
+                        && (b.invited
+                            || mix(to as u64 ^ p.id) % 100
+                                < ((f64::from(p.active) + f64::from(p.curiosity())) / 2.
+                                    + f64::from(p.independence()) * 0.16
+                                    + p.emotion * 0.12)
+                                    .clamp(5., 95.) as u64)
+                }) && eligible(p)
+            })
+            .map(|p| p.id)
+            .collect();
+        if leads.is_empty() {
             return false;
         }
-        let mut trip = self.trip.take().unwrap();
+        leads.sort_by_key(|id| mix(id.rotate_left(19) ^ to as u64));
+        for lead in leads {
+            if self.away(lead) {
+                continue;
+            }
+            let bag = self
+                .pets
+                .iter_mut()
+                .find(|p| p.id == lead)
+                .unwrap()
+                .bag
+                .take()
+                .unwrap();
+            let mut party = vec![lead];
+            let id = self.id();
+            let seed = mix(id ^ to as u64 ^ lead.rotate_left(31));
+            // A manual departure is solo. A second ready, autonomous companion
+            // can share the leader's food, returning its own bag to inventory.
+            if !bag.invited && mix(seed ^ 0x70616972) % 100 < 40 {
+                let companion = self
+                    .pets
+                    .iter()
+                    .filter(|p| {
+                        p.id != lead
+                            && eligible(p)
+                            && !self.away(p.id)
+                            && p.bag
+                                .as_ref()
+                                .is_none_or(|b| !b.invited && b.ready_at <= to)
+                            && !self.quarrels.contains(&format!(
+                                "{}:{}",
+                                lead.min(p.id),
+                                lead.max(p.id)
+                            ))
+                    })
+                    .min_by_key(|p| mix(seed ^ p.id))
+                    .map(|p| p.id);
+                if let Some(other) = companion {
+                    if self.pet(other).unwrap().bag.is_some() {
+                        self.unpack(other).expect("eligible companion");
+                    }
+                    party.push(other);
+                }
+            }
+            let supply = bag.food;
+            let food = content.items.get(&supply);
+            let bias = food.map_or(0, |i| i.wildlife_bias);
+            let destination = self.choose_route(seed, &party, bias);
+            let meals = bag.portions;
+            let duration = (travel_secs * (1 + i64::from(meals)) / 2
+                * (75
+                    + (mix(seed ^ 73) % 51) as i64
+                    + food.map_or(0, |i| i64::from(i.duration_bonus)))
+                / 100)
+                .max(3);
+            let invited_by_player = bag.invited;
+            let rainy = weather && rain_event(seed);
+            let seed = if bias > 0 && destination.encounter(seed, rainy).species.is_none() {
+                mix(seed ^ 319)
+            } else {
+                seed
+            };
+            let encounter = destination.encounter(seed, rainy).clone();
+            let haul = outings::draw(seed, meals, party.len() == 2, &encounter.reward);
+            self.trips.push(Trip {
+                id,
+                destination,
+                supply,
+                invited_by_player,
+                notes_written: 0,
+                meals,
+                haul: Some(haul),
+                drawn: Some(encounter),
+                party,
+                departed: to,
+                returns: to + duration,
+                seed,
+                rainy,
+                observed: false,
+            });
+        }
+        self.settle_trips(to, content);
+        true
+    }
+
+    fn settle_trips(&mut self, now: i64, content: &Content) -> bool {
+        // Replay checkpoints in chronological order even when several trips
+        // finish offline. Egg pity and first discoveries depend on this order.
+        let mut changed = false;
+        loop {
+            let next = self
+                .trips
+                .iter()
+                .enumerate()
+                .map(|(index, t)| {
+                    let at = if t.notes_written >= 3 {
+                        t.returns
+                    } else {
+                        t.checkpoint(t.notes_written)
+                    };
+                    (at, t.id, index)
+                })
+                .min();
+            let Some((at, _, index)) = next.filter(|(at, _, _)| *at <= now) else {
+                break;
+            };
+            let trip = self.trips.remove(index);
+            self.settle_trip(trip, at, content);
+            changed = true;
+        }
+        changed
+    }
+
+    fn settle_trip(&mut self, mut trip: Trip, now: i64, content: &Content) {
+        let due = trip.stage(now) + 1;
         for stage in trip.notes_written..due {
             for &id in &trip.party {
                 let card = (stage == 1).then(|| {
@@ -1412,8 +1489,8 @@ impl World {
         trip.notes_written = due;
         trip.observed = due >= 2;
         if now < trip.returns {
-            self.trip = Some(trip);
-            return true;
+            self.trips.push(trip);
+            return;
         }
         let reward = trip.encounter().reward.as_str();
         if let Some(species) = &trip.encounter().species {
@@ -1456,6 +1533,7 @@ impl World {
             let before: Vec<_> = Route::all().filter(|r| r.accessible(pet)).collect();
             pet.experience = pet.experience.saturating_add(12);
             pet.journeys = pet.journeys.saturating_add(1);
+            pet.next_trip = trip.returns + 30 * 60;
             let visits = pet.memory.visits.entry(trip.destination).or_default();
             *visits = visits.saturating_add(1);
             pet.memory.encounters.insert(trip.encounter().note.clone());
@@ -1502,8 +1580,6 @@ impl World {
                 .or_default();
             *bond = bond.saturating_add(4).min(100);
         }
-        self.next_trip = trip.returns + 30 * 60;
-        true
     }
 
     fn record(

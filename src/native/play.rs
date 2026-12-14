@@ -224,14 +224,15 @@ impl App {
     fn choose_game(&mut self, now: Instant) {
         self.play.next = now + Duration::from_secs(18 + self.play.roll() % 23);
         let w = &self.session.world;
-        if !self.session.settings.desktop_play || w.packed.is_some() || self.smoke.is_some() {
+        if !self.session.settings.desktop_play || self.smoke.is_some() {
             return;
         }
         let candidates: Vec<_> = w
             .pets
             .iter()
             .filter(|p| {
-                self.can_play(p.id)
+                p.bag.is_none()
+                    && self.can_play(p.id)
                     && !self.hovering(p.id)
                     && self.animals[&p.id].explorer.can_greet()
                     && p.stats.energy > 48.

@@ -220,6 +220,65 @@ fn read_world(path: &Path) -> io::Result<World> {
     decode(&fs::read(path)?)
 }
 
+// Through v9 a household had exactly one bag and at most one active journey.
+fn migrate_travel(value: &mut serde_json::Value, ver: u64) -> io::Result<()> {
+    use serde_json::json;
+    let trip = value["trip"].take();
+    let food = value["packed"].take();
+    let invited = value["invited"].take();
+    let portions = if ver < 9 {
+        json!(1)
+    } else {
+        value.get("portions").cloned().unwrap_or(json!(1))
+    };
+    let ready_at = value.get("ready_at").cloned().unwrap_or(json!(0));
+    let cooldown = value["next_trip"]
+        .as_i64()
+        .ok_or_else(|| invalid("缺少旅行时间"))?;
+    if !(0..=253_402_300_799).contains(&cooldown)
+        || (!food.is_null() && !trip.is_null())
+        || (food.is_null() && (!invited.is_null() || portions != 1))
+    {
+        return Err(invalid("旧存档的行囊或旅行时间不合法"));
+    }
+    value["trips"] = if trip.is_null() {
+        json!([])
+    } else {
+        json!([trip])
+    };
+    let returned: BTreeSet<_> = value["diary"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["kind"] == "trip" && e["at"].as_i64() == Some(cooldown - 1800))
+        .filter_map(|e| e["pet"].as_u64())
+        .collect();
+    let pets = value["pets"]
+        .as_array_mut()
+        .ok_or_else(|| invalid("缺少宠物资料"))?;
+    for pet in pets.iter_mut() {
+        if !pet.is_object() {
+            return Err(invalid("旧存档的宠物资料不合法"));
+        }
+        pet["next_trip"] = json!(
+            if pet["id"].as_u64().is_some_and(|id| returned.contains(&id)) {
+                cooldown
+            } else {
+                0
+            }
+        );
+        pet["bag"] = json!(null);
+    }
+    if !food.is_null() {
+        let owner = pets
+            .iter_mut()
+            .find(|p| invited.is_null() || p["id"] == invited)
+            .ok_or_else(|| invalid("旧行囊找不到对应的伙伴"))?;
+        owner["bag"] = json!({"food": food, "portions": portions, "ready_at": ready_at, "invited": !invited.is_null()});
+    }
+    Ok(())
+}
+
 fn decode(bytes: &[u8]) -> io::Result<World> {
     let mut value: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
     let ver = value
@@ -243,16 +302,18 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
             root.entry(field).or_insert(default);
         }
     }
+    if ver < 10 {
+        migrate_travel(&mut value, ver)?;
+    }
     if ver < u64::from(SAVE_VERSION) {
         value["schema_version"] = serde_json::json!(SAVE_VERSION);
     }
     let mut world: World = serde_json::from_value(value).map_err(invalid)?;
     if ver < 9 {
-        if let Some(trip) = &mut world.trip {
+        for trip in &mut world.trips {
             trip.haul = None;
             trip.meals = 1;
         }
-        world.portions = 1;
     }
     if ver < 4 {
         use crate::travel::Route;
@@ -267,7 +328,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         }
     }
     if ver < 5 {
-        if let Some(trip) = &mut world.trip {
+        for trip in &mut world.trips {
             trip.drawn = None;
         }
         for pet in &mut world.pets {
@@ -287,7 +348,7 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
                         .iter()
                         .chain(&d.rain)
                         .any(|event| event.note == e.kind)
-                }) && world.trip.as_ref().is_none_or(|t| e.at < t.departed)
+                }) && world.trips.iter().all(|t| e.at < t.departed)
                 {
                     pet.memory.encounters.insert(e.kind.clone());
                 }
@@ -304,7 +365,12 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         for key in world
             .inventory
             .keys()
-            .chain(world.packed.iter())
+            .chain(
+                world
+                    .pets
+                    .iter()
+                    .filter_map(|p| p.bag.as_ref().map(|b| &b.food)),
+            )
             .chain(world.display_case.iter())
         {
             world
@@ -326,19 +392,10 @@ fn validate(w: &World) -> io::Result<()> {
     let time = |t: i64| (0..=253_402_300_799).contains(&t);
     if w.schema_version != SAVE_VERSION
         || !time(w.cursor)
-        || !time(w.next_trip)
-        || !time(w.ready_at)
-        || !(1..=crate::game::MAX_MEALS).contains(&w.portions)
-        || (w.packed.is_none() && w.portions != 1)
-        || w.packed.as_ref().is_some_and(|k| {
-            w.trip.is_some()
-                || w.inventory.get(k).copied().unwrap_or(0) > 1_000_000 - u32::from(w.portions)
-        })
+        || w.trips.len() > w.pets.len()
         || w.specimens
             .values()
             .any(|f| !time(f.first) || f.total == 0 || !(1..=3).contains(&f.best))
-        || w.invited
-            .is_some_and(|id| !ids.contains(&id) || w.packed.is_none() || w.trip.is_some())
         || w.pets.len() + w.eggs.len() > valid_pet_limit()
         || w.eggs.len() > crate::game::eggs::CAPACITY
         || w.egg_misses >= crate::game::eggs::GUARANTEE
@@ -349,7 +406,7 @@ fn validate(w: &World) -> io::Result<()> {
                 || e.trip > w.serial
                 || !ids.contains(&e.finder)
                 || ids.contains(&e.trip)
-                || w.trip.as_ref().is_some_and(|t| t.id == e.trip)
+                || w.trips.iter().any(|t| t.id == e.trip)
                 || w.eggs[..i].iter().any(|other| other.trip == e.trip)
                 || !crate::game::eggs::eligible(&e.species)
         })
@@ -416,9 +473,15 @@ fn validate(w: &World) -> io::Result<()> {
     {
         return Err(invalid("存档中的日记或图鉴不合法"));
     }
-    if let Some(t) = &w.trip {
+    let mut trip_ids = BTreeSet::new();
+    let mut away = BTreeSet::new();
+    for t in &w.trips {
         let party = t.party.iter().copied().collect::<BTreeSet<_>>();
-        if t.id == 0
+        if !trip_ids.insert(t.id)
+            || ids.contains(&t.id)
+            || mess.contains(&t.id)
+            || !party.is_disjoint(&away)
+            || t.id == 0
             || t.notes_written > 3
             || !(1..=crate::game::MAX_MEALS).contains(&t.meals)
             || t.haul.as_ref().is_some_and(|v| {
@@ -439,6 +502,29 @@ fn validate(w: &World) -> io::Result<()> {
             || t.returns <= t.departed
         {
             return Err(invalid("无效的旅行记录"));
+        }
+        away.extend(party);
+    }
+    let mut reserved = std::collections::BTreeMap::new();
+    for pet in &w.pets {
+        if !time(pet.next_trip) {
+            return Err(invalid("无效的休息时间"));
+        }
+        if let Some(bag) = &pet.bag {
+            if away.contains(&pet.id)
+                || !time(bag.ready_at)
+                || bag.food.is_empty()
+                || !(1..=crate::game::MAX_MEALS).contains(&bag.portions)
+            {
+                return Err(invalid("无效的个人行囊"));
+            }
+            let total = reserved
+                .entry(&bag.food)
+                .or_insert_with(|| w.inventory.get(&bag.food).copied().unwrap_or(0));
+            *total += u32::from(bag.portions);
+            if *total > 1_000_000 {
+                return Err(invalid("撤回行囊后超过背包容量"));
+            }
         }
     }
     Ok(())

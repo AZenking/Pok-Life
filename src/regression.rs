@@ -39,6 +39,28 @@ impl Drop for Temp {
     }
 }
 
+fn legacy_world(w: &World) -> serde_json::Value {
+    use serde_json::json;
+    let mut old = json!(w);
+    old["schema_version"] = json!(9);
+    old["trip"] = json!(w.trips.first());
+    old.as_object_mut().unwrap().remove("trips");
+    old["next_trip"] = json!(w.pets.iter().map(|p| p.next_trip).max().unwrap_or(0));
+    let bag = w
+        .pets
+        .iter()
+        .find_map(|p| p.bag.as_ref().map(|b| (p.id, b)));
+    old["packed"] = json!(bag.map(|(_, b)| &b.food));
+    old["portions"] = json!(bag.map_or(1, |(_, b)| b.portions));
+    old["ready_at"] = json!(bag.map_or(0, |(_, b)| b.ready_at));
+    old["invited"] = json!(bag.and_then(|(id, b)| b.invited.then_some(id)));
+    for p in old["pets"].as_array_mut().unwrap() {
+        p.as_object_mut().unwrap().remove("bag");
+        p.as_object_mut().unwrap().remove("next_trip");
+    }
+    old
+}
+
 fn family() -> (Content, World, u64) {
     let content = Content::default();
     let mut world = World::new(START);
@@ -110,22 +132,22 @@ fn staging_and_saved_travel_settle_once_across_restarts() {
     let mut session = Session::open(store).unwrap();
     assert!(session.notice.is_empty());
     session.setting(|s| s.weather = true).unwrap();
-    session.change(|w, c| w.pack_meal("berry", c)).unwrap();
+    session.change(|w, c| w.pack_meal(pet, "berry", c)).unwrap();
     assert_eq!(session.world.quantity("berry"), 2);
-    session.change(|w, _| w.unpack()).unwrap();
+    session.change(|w, _| w.unpack(pet)).unwrap();
     assert_eq!(session.world.quantity("berry"), 3);
-    session.change(|w, c| w.pack_meal("berry", c)).unwrap();
+    session.change(|w, c| w.pack_meal(pet, "berry", c)).unwrap();
     for now in START + 1..START + 90 {
         session.advance(now, false, 30, None).unwrap();
-        if session.world.trip.is_some() {
+        if !session.world.trips.is_empty() {
             break;
         }
     }
-    let due = session.world.trip.as_ref().unwrap().returns;
+    let due = session.world.trips.first().unwrap().returns;
     let drawn: u32 = session
         .world
-        .trip
-        .as_ref()
+        .trips
+        .first()
         .unwrap()
         .haul
         .as_ref()
@@ -135,12 +157,12 @@ fn staging_and_saved_travel_settle_once_across_restarts() {
         .sum();
     assert!(session.world.away(pet));
     assert_eq!(session.world.quantity("berry"), 2);
-    assert!(session.world.packed.is_none());
+    assert!(session.world.pets[0].bag.is_none());
     drop(session);
     let mut replay = Session::open(Store::open(&temp.0).unwrap()).unwrap();
     assert!(replay.world.away(pet));
     replay.advance(due - 4, true, 30, None).unwrap();
-    assert!(replay.world.trip.as_ref().unwrap().observed);
+    assert!(replay.world.trips.first().unwrap().observed);
     assert!(replay.world.diary.iter().any(|e| e
         .postcard
         .as_deref()
@@ -183,15 +205,15 @@ fn two_pets_evolve_and_return_without_losing_identity() {
     let first_seen = world.dex["bloom"].first_seen;
     let mut trips = 0;
     for window in 0..4 {
-        world.pack_meal("berry", &content).unwrap();
+        world.pack_meal(a, "berry", &content).unwrap();
         let start = world.cursor;
         for now in start + 1..start + 350 {
             world.advance(now, &content, false, false, 30, None);
-            if world.trip.is_some() {
+            if !world.trips.is_empty() {
                 break;
             }
         }
-        let trip = world.trip.clone().unwrap();
+        let trip = world.trips[0].clone();
         world.advance(trip.returns, &content, false, true, 30, None);
         if trip.party.len() == 2 {
             assert_eq!(
@@ -249,7 +271,7 @@ fn legacy_snapshot_exports_and_imports_without_overwriting_an_existing_backup() 
     let (_, world, pet) = family();
     let temp = Temp::new();
     let old = temp.0.join("old.json");
-    let mut encoded = serde_json::to_value(&world).unwrap();
+    let mut encoded = legacy_world(&world);
     encoded["schema_version"] = serde_json::json!(1);
     encoded.as_object_mut().unwrap().remove("relationships");
     encoded.as_object_mut().unwrap().remove("display_case");
@@ -452,16 +474,30 @@ fn leaving_for_a_trip_clears_imitation_before_it_expires() -> io::Result<()> {
         .unwrap();
     let now = Instant::now();
     session.imitate_eevee(ditto, true, now).unwrap();
-    session.change(|w, c| w.pack_meal("berry", c)).unwrap();
+    session
+        .change(|w, c| w.pack_meal(ditto, "berry", c))
+        .unwrap();
     session.change(|w, _| w.invite(ditto)).unwrap();
-    session.advance(session.world.ready_at, false, 5, Some(resident))?;
+    session.advance(
+        session
+            .world
+            .pet(ditto)
+            .unwrap()
+            .bag
+            .as_ref()
+            .unwrap()
+            .ready_at,
+        false,
+        5,
+        Some(resident),
+    )?;
     assert!(session.world.away(ditto));
     assert!(!session.is_imitating(ditto, now + Duration::from_secs(1)));
     assert!(session
         .imitate_eevee(ditto, true, now + Duration::from_secs(1))
         .is_err());
 
-    let returns = session.world.trip.as_ref().unwrap().returns;
+    let returns = session.world.trips.first().unwrap().returns;
     session.advance(returns, false, 5, None)?;
     assert!(!session.world.away(ditto));
     assert!(!session.is_imitating(ditto, now + Duration::from_secs(6)));
@@ -583,14 +619,14 @@ fn creek_journey_catches_up_offline_and_rewards_once() {
     use crate::game::Route;
     let (content, mut world, pet) = family();
     // This fixture represents a v4 trip with a destination and duration already committed.
-    world.pack_meal("berry", &content).unwrap();
+    world.pack_meal(pet, "berry", &content).unwrap();
     for tick in START + 1..START + 90 {
         world.advance(tick, &content, false, false, 30, None);
-        if world.trip.is_some() {
+        if !world.trips.is_empty() {
             break;
         }
     }
-    let active = world.trip.as_mut().unwrap();
+    let active = world.trips.first_mut().unwrap();
     active.destination = Route::Creek;
     active.haul = None; // v4 predates the random loot table.
     active.drawn = None;
@@ -627,7 +663,7 @@ fn creek_journey_catches_up_offline_and_rewards_once() {
     assert_eq!(replay.discoveries["river_glass"].place, "林间浅溪");
     assert_eq!(replay.quantity("berry"), 3);
 
-    let mut old = serde_json::to_value(&world).unwrap();
+    let mut old = legacy_world(&world);
     old["schema_version"] = 2.into();
     old.as_object_mut().unwrap().remove("planned_route");
     let active = old["trip"].as_object_mut().unwrap();
@@ -674,11 +710,11 @@ fn foraging_restores_travel_supplies_once_across_restarts() {
         world.pets[0].stats.satiety = 20.0;
         world.care(id, Care::Feed(Food::Berry), &content).unwrap();
     }
-    assert!(world.pack_meal("berry", &content).is_err());
+    assert!(world.pack_meal(id, "berry", &content).is_err());
     world.forage(id, &content).unwrap();
-    world.pack_meal("berry", &content).unwrap();
-    assert_eq!(world.packed.as_deref(), Some("berry"));
-    world.unpack().unwrap();
+    world.pack_meal(id, "berry", &content).unwrap();
+    assert_eq!(world.pets[0].bag.as_ref().unwrap().food, "berry");
+    world.unpack(id).unwrap();
     world.pets[0].stats.satiety = 20.0;
     world.care(id, Care::Feed(Food::Berry), &content).unwrap();
     let temp = Temp::new();
@@ -695,21 +731,21 @@ fn foraging_restores_travel_supplies_once_across_restarts() {
 #[test]
 fn forest_trips_vary_and_growth_opens_other_regions() {
     use crate::travel::Route;
-    let (content, base, _) = family();
+    let (content, base, id) = family();
     let mut outcomes = std::collections::BTreeSet::new();
     let mut random_times = std::collections::BTreeSet::new();
     for seed in 0..160 {
         let mut w = base.clone();
         w.cursor += seed;
-        w.pack_meal("berry", &content).unwrap();
+        w.pack_meal(id, "berry", &content).unwrap();
         let start = w.cursor;
         for t in start + 1..start + 90 {
             w.advance(t, &content, false, false, 30, None);
-            if w.trip.is_some() {
+            if !w.trips.is_empty() {
                 break;
             }
         }
-        let trip = w.trip.unwrap();
+        let trip = w.trips.pop().unwrap();
         outcomes.insert(trip.destination);
         random_times.insert(trip.returns - trip.departed);
         assert_eq!(trip.destination.data().region, "常磐森林");
@@ -736,16 +772,16 @@ fn empty_bag_cooking_invitation_and_old_prepared_save() {
     w.inventory.clear();
     assert!(w.cook("berry_rice", &c).is_err());
     w.cook("bento", &c).unwrap();
-    w.pack_meal("bento", &c).unwrap();
+    w.pack_meal(other, "bento", &c).unwrap();
     w.invite(other).unwrap();
-    let due = w.ready_at;
-    assert!(due > w.cursor && w.invited == Some(other));
+    let due = w.pet(other).unwrap().bag.as_ref().unwrap().ready_at;
+    assert!(due > w.cursor && w.pet(other).unwrap().bag.as_ref().unwrap().invited);
     let dir = Temp::new();
     let store = Store::open(&dir.0).unwrap();
     store.save(&w).unwrap();
     let (mut w, _) = store.load().unwrap();
     w.advance(due, &c, false, false, 30, None);
-    let trip = w.trip.as_ref().unwrap();
+    let trip = w.trips.first().unwrap();
     assert!(trip.invited_by_player && !trip.party.contains(&first) && trip.party.contains(&other));
     assert_eq!(trip.supply, "bento");
     assert_eq!(w.quantity("bento"), 0);
@@ -755,8 +791,8 @@ fn empty_bag_cooking_invitation_and_old_prepared_save() {
     let old_inventory = w.inventory.clone();
     w.advance(returns + 1, &c, false, true, 30, None);
     assert_eq!(old_inventory, w.inventory);
-    w.pack_meal("berry", &c).unwrap();
-    let mut old = serde_json::to_value(&w).unwrap();
+    w.pack_meal(first, "berry", &c).unwrap();
+    let mut old = legacy_world(&w);
     old["schema_version"] = 4.into();
     old["planned_route"] = "ruins".into();
     old["choose_route_on_departure"] = false.into();
@@ -767,8 +803,8 @@ fn empty_bag_cooking_invitation_and_old_prepared_save() {
     let (mut migrated, backup) = store.load().unwrap();
     assert!(!backup);
     assert_eq!(migrated.pet(other).unwrap().journeys, 1);
-    assert_eq!(migrated.packed.as_deref(), Some("berry"));
-    migrated.unpack().unwrap();
+    assert_eq!(migrated.pets[0].bag.as_ref().unwrap().food, "berry");
+    migrated.unpack(first).unwrap();
     assert_eq!(migrated.quantity("berry"), old_inventory["berry"]);
 }
 
@@ -802,10 +838,17 @@ fn meals_change_travel_odds_and_can_be_eaten_after_cooking() {
             w.cursor += seed;
             w.inventory.insert("seed".into(), 1);
             w.cook(dish, &c).unwrap();
-            w.pack_meal(dish, &c).unwrap();
+            w.pack_meal(id, dish, &c).unwrap();
             w.invite(id).unwrap();
-            w.advance(w.ready_at, &c, false, false, 30, None);
-            let t = w.trip.as_ref().unwrap();
+            w.advance(
+                w.pet(id).unwrap().bag.as_ref().unwrap().ready_at,
+                &c,
+                false,
+                false,
+                30,
+                None,
+            );
+            let t = w.trips.first().unwrap();
             wildlife[index] +=
                 u32::from(t.destination.encounter(t.seed, t.rainy).species.is_some());
         }
@@ -919,7 +962,7 @@ fn failed_save_rolls_back_cooking_packing_and_sale() -> io::Result<()> {
     assert!(session
         .change(|w, c| {
             w.cook("bento", c)?;
-            w.pack_meal("bento", c)
+            w.pack_meal(w.pets[0].id, "bento", c)
         })
         .is_err());
     assert!(session
@@ -927,7 +970,7 @@ fn failed_save_rolls_back_cooking_packing_and_sale() -> io::Result<()> {
         .is_err());
     assert_eq!(session.world.quantity("berry"), 3);
     assert!(
-        session.world.packed.is_none()
+        session.world.pets[0].bag.is_none()
             && session.world.coins == 0
             && session.world.quantity("bento") == 0
     );
@@ -946,18 +989,18 @@ fn zero_berry_trip_returns_seed_for_all_five_uses_in_either_departure_mode() {
             w.cursor += offset;
             w.inventory.clear();
             w.cook("bento", &c).unwrap();
-            w.pack_meal("bento", &c).unwrap();
+            w.pack_meal(id, "bento", &c).unwrap();
             if invited {
                 w.invite(id).unwrap();
             }
             let start = w.cursor;
             for t in start + 1..start + 90 {
                 w.advance(t, &c, false, false, 30, None);
-                if w.trip.is_some() {
+                if !w.trips.is_empty() {
                     break;
                 }
             }
-            let active = w.trip.as_ref().unwrap();
+            let active = w.trips.first().unwrap();
             assert_eq!(active.invited_by_player, invited);
             let at = active.returns;
             let original = w.clone();
@@ -1155,10 +1198,10 @@ fn travel_egg_is_shared_and_hatches_once_after_offline_time() -> io::Result<()> 
     let (c, mut w, id) = family();
     let second = w.adopt("二宝", "sprout", &c).unwrap();
     w.egg_misses = GUARANTEE - 1;
-    w.pack_meal("berry", &c).unwrap();
+    w.pack_meal(id, "berry", &c).unwrap();
     w.invite(id).unwrap();
     w.advance(START + 60, &c, false, false, 30, None);
-    let trip = w.trip.as_mut().unwrap();
+    let trip = w.trips.first_mut().unwrap();
     trip.party = vec![id, second];
     let (due, trip_id) = (trip.returns, trip.id);
     let mut offline = w.clone();
@@ -1199,7 +1242,7 @@ fn older_saves_keep_pets_and_failed_hatching_keeps_the_egg() -> io::Result<()> {
     use crate::game::eggs::*;
     let (c, mut w, id) = family();
     let tmp = Temp::new();
-    let mut old = serde_json::to_value(&w)?;
+    let mut old = legacy_world(&w);
     old["schema_version"] = serde_json::json!(7);
     for key in ["eggs", "egg_misses"] {
         old.as_object_mut().unwrap().remove(key);
@@ -1210,11 +1253,11 @@ fn older_saves_keep_pets_and_failed_hatching_keeps_the_egg() -> io::Result<()> {
     assert_eq!(upgraded.pets[0].id, id);
     assert!(upgraded.eggs.is_empty());
     assert_eq!(upgraded.egg_misses, 0);
-    w.pack_meal("berry", &c).unwrap();
+    w.pack_meal(id, "berry", &c).unwrap();
     w.invite(id).unwrap();
     w.egg_misses = GUARANTEE - 1;
     w.advance(START + 60, &c, false, false, 30, None);
-    let trip = w.trip.as_ref().unwrap();
+    let trip = w.trips.first().unwrap();
     let (at, key) = (trip.returns + INCUBATION, trip.id);
     w.advance(at, &c, false, true, 30, None);
     store.save(&w)?;
@@ -1448,14 +1491,14 @@ fn autonomous_invites_obey_sleep_cooldowns_and_quarrels() {
 fn portions_are_reserved_refundable_and_extend_an_outing() -> io::Result<()> {
     let (c, mut w, id) = family();
     w.protect("berry", &c).unwrap();
-    assert!(w.pack_portions("berry", 3, &c).is_err());
-    w.pack_portions("berry", 2, &c).unwrap();
+    assert!(w.pack_portions(id, "berry", 3, &c).is_err());
+    w.pack_portions(id, "berry", 2, &c).unwrap();
     assert_eq!(w.available("berry"), 0);
-    assert!(w.pack_portions("berry", 3, &c).is_err());
-    assert_eq!(w.portions, 2);
-    w.pack_meal("berry", &c).unwrap();
+    assert!(w.pack_portions(id, "berry", 3, &c).is_err());
+    assert_eq!(w.pets[0].bag.as_ref().unwrap().portions, 2);
+    w.pack_meal(id, "berry", &c).unwrap();
     assert_eq!(w.quantity("berry"), 2);
-    w.unpack().unwrap();
+    w.unpack(id).unwrap();
     w.protect("berry", &c).unwrap();
     assert_eq!(w.quantity("berry"), 3);
     let dir = Temp::new();
@@ -1463,17 +1506,24 @@ fn portions_are_reserved_refundable_and_extend_an_outing() -> io::Result<()> {
     let mut previous = 0;
     for portions in 1..=3 {
         let mut x = w.clone();
-        x.pack_portions("berry", portions, &c).unwrap();
+        x.pack_portions(id, "berry", portions, &c).unwrap();
         x.invite(id).unwrap();
         store.save(&x)?;
         let (mut x, _) = store.load()?;
-        x.advance(x.ready_at, &c, false, false, 1800, None);
-        let t = x.trip.as_ref().unwrap();
+        x.advance(
+            x.pet(id).unwrap().bag.as_ref().unwrap().ready_at,
+            &c,
+            false,
+            false,
+            1800,
+            None,
+        );
+        let t = x.trips.first().unwrap();
         assert_eq!(t.meals, portions);
         assert_eq!(x.quantity("berry"), 3 - u32::from(portions));
         assert!(t.returns - t.departed > previous);
         previous = t.returns - t.departed;
-        assert_eq!(x.portions, 1);
+        assert!(x.pets[0].bag.is_none());
     }
     Ok(())
 }
@@ -1490,14 +1540,16 @@ fn shared_finds_vary_and_are_preserved_once_after_selling_and_reload() -> io::Re
     for offset in 0..400 {
         let mut w = base.clone();
         w.cursor += offset;
-        w.pack_portions("berry", 3, &c).unwrap();
-        for t in w.ready_at..w.ready_at + 45 {
+        w.pack_portions(id, "berry", 3, &c).unwrap();
+        for t in w.pet(id).unwrap().bag.as_ref().unwrap().ready_at
+            ..w.pet(id).unwrap().bag.as_ref().unwrap().ready_at + 45
+        {
             w.advance(t, &c, false, false, 30, None);
-            if w.trip.is_some() {
+            if !w.trips.is_empty() {
                 break;
             }
         }
-        let t = w.trip.clone().unwrap();
+        let t = w.trips[0].clone();
         let haul = t.haul.clone().unwrap();
         let mut offline = w.clone();
         w.advance(t.returns, &c, false, false, 30, None);
@@ -1560,13 +1612,20 @@ fn shared_finds_vary_and_are_preserved_once_after_selling_and_reload() -> io::Re
 #[test]
 fn v8_in_flight_keeps_its_promised_reward() -> io::Result<()> {
     let (c, mut w, id) = family();
-    w.pack_meal("berry", &c).unwrap();
+    w.pack_meal(id, "berry", &c).unwrap();
     w.invite(id).unwrap();
-    w.advance(w.ready_at, &c, false, false, 30, None);
-    let trip = w.trip.as_ref().unwrap();
+    w.advance(
+        w.pet(id).unwrap().bag.as_ref().unwrap().ready_at,
+        &c,
+        false,
+        false,
+        30,
+        None,
+    );
+    let trip = w.trips.first().unwrap();
     let due = trip.returns;
     let key = trip.drawn.as_ref().unwrap().reward.clone();
-    let mut json = serde_json::to_value(&w).unwrap();
+    let mut json = legacy_world(&w);
     json["schema_version"] = 8.into();
     for k in ["portions", "specimens"] {
         json.as_object_mut().unwrap().remove(k);
@@ -1578,9 +1637,165 @@ fn v8_in_flight_keeps_its_promised_reward() -> io::Result<()> {
     let store = Store::open(&dir.0)?;
     fs::write(dir.0.join("save.json"), serde_json::to_vec(&json)?)?;
     let (mut w, _) = store.load()?;
-    assert_eq!(w.trip.as_ref().unwrap().returns, due);
+    assert_eq!(w.trips.first().unwrap().returns, due);
     w.advance(due + 30, &c, false, true, 30, None);
     assert_eq!(w.inventory.values().sum::<u32>(), 4);
     assert!(w.quantity(&key) > 0);
+    Ok(())
+}
+
+#[test]
+fn v9_traveler_and_second_pet_can_take_separate_trips_across_restarts() -> io::Result<()> {
+    let (c, mut w, a) = family();
+    let b = w.adopt("二宝", "sprout", &c).unwrap();
+    w.pack_portions(a, "berry", 2, &c).unwrap();
+    w.invite(a).unwrap();
+    w.advance(START + 10, &c, false, false, 1800, Some(b));
+    let original = w.journey(a).unwrap().clone();
+    let dir = Temp::new();
+    fs::write(
+        dir.0.join("save.json"),
+        serde_json::to_vec(&legacy_world(&w))?,
+    )?;
+    let store = Store::open(&dir.0)?;
+    let (mut w, recovered) = store.load()?;
+    assert!(!recovered && w.away(a) && !w.away(b));
+    assert!(w.pack_meal(a, "berry", &c).is_err());
+    w.pack_meal(b, "berry", &c).unwrap();
+    w.invite(b).unwrap();
+    store.save(&w)?;
+    let (mut w, _) = store.load()?;
+    w.advance(START + 20, &c, false, false, 120, None);
+    assert_eq!(w.trips.len(), 2);
+    assert_eq!(w.journey(b).unwrap().party, vec![b]);
+    assert_eq!(
+        serde_json::json!(w.journey(a).unwrap()),
+        serde_json::json!(original)
+    );
+    let early = w.journey(b).unwrap().returns;
+    let late = original.returns;
+    assert!(early < late);
+    let mut invalid = w.clone();
+    invalid.trips[1].party = invalid.trips[0].party.clone();
+    assert!(store.save(&invalid).is_err());
+    store.save(&w)?;
+    let (mut offline, _) = store.load()?;
+    offline.advance(late + 60, &c, false, true, 1800, None);
+    w.advance(early, &c, false, true, 1800, None);
+    assert!(w.away(a) && !w.away(b));
+    assert_eq!(w.pet(b).unwrap().next_trip, early + 1800);
+    assert!(w.pet(a).unwrap().next_trip < early);
+    w.advance(late, &c, false, true, 1800, None);
+    assert_eq!(w.inventory, offline.inventory);
+    assert_eq!(w.egg_misses, offline.egg_misses);
+    assert_eq!(serde_json::json!(w.eggs), serde_json::json!(offline.eggs));
+    assert_eq!(
+        serde_json::json!(w.specimens),
+        serde_json::json!(offline.specimens)
+    );
+    store.save(&offline)?;
+    let (mut done, _) = store.load()?;
+    done.advance(late + 120, &c, false, true, 1800, None);
+    assert!(done.trips.is_empty());
+    assert_eq!(done.inventory, w.inventory);
+    assert_eq!(
+        done.diary
+            .iter()
+            .filter(|e| e.kind == "trip")
+            .map(|e| e.pet)
+            .collect::<Vec<_>>(),
+        [b, a]
+    );
+    Ok(())
+}
+
+#[test]
+fn bags_reserve_only_their_own_food_and_keep_independent_deadlines() -> io::Result<()> {
+    let (c, mut w, a) = family();
+    let b = w.adopt("二宝", "sprout", &c).unwrap();
+    w.pack_portions(a, "berry", 2, &c).unwrap();
+    w.pack_meal(b, "berry", &c).unwrap();
+    let a_ready = w.pet(a).unwrap().bag.as_ref().unwrap().ready_at;
+    assert_eq!(w.reserved("berry"), 3);
+    assert!(w.pack_portions(b, "berry", 2, &c).is_err());
+    w.unpack(b).unwrap();
+    assert_eq!(w.available("berry"), 1);
+    assert_eq!(w.pet(a).unwrap().bag.as_ref().unwrap().ready_at, a_ready);
+    w.pack_meal(b, "berry", &c).unwrap();
+    w.invite(b).unwrap();
+    let dir = Temp::new();
+    let store = Store::open(&dir.0)?;
+    store.save(&w)?;
+    let (mut w, _) = store.load()?;
+    w.advance(START + 30, &c, false, false, 1800, Some(a));
+    assert!(w.away(b) && !w.away(a));
+    assert_eq!(w.reserved("berry"), 2);
+    for t in START + 31..START + 90 {
+        w.advance(t, &c, false, false, 1800, None);
+        if w.away(a) {
+            break;
+        }
+    }
+    assert_eq!(w.trips.len(), 2);
+    assert!(!w.journey(a).unwrap().invited_by_player);
+    assert!(w.journey(b).unwrap().invited_by_player);
+    assert_eq!(w.quantity("berry"), 0);
+    Ok(())
+}
+
+#[test]
+fn autonomous_partners_share_one_meal_and_never_join_twice() {
+    let (c, mut base, a) = family();
+    let b = base.adopt("二宝", "sprout", &c).unwrap();
+    let mut paired = false;
+    let mut separate = false;
+    for offset in 0..200 {
+        let mut w = base.clone();
+        w.cursor += offset;
+        w.pack_meal(a, "berry", &c).unwrap();
+        w.pack_meal(b, "berry", &c).unwrap();
+        w.advance(w.cursor + 30, &c, false, false, 1800, None);
+        for t in w.cursor + 1..w.cursor + 61 {
+            if w.away(a) && w.away(b) {
+                break;
+            }
+            w.advance(t, &c, false, false, 1800, None);
+        }
+        assert!(w.away(a) && w.away(b));
+        assert_eq!(w.trips.iter().map(|t| t.party.len()).sum::<usize>(), 2);
+        assert_eq!(w.quantity("berry") as usize + w.trips.len(), 3);
+        assert_eq!(w.reserved("berry"), 0);
+        paired |= w.trips.len() == 1;
+        separate |= w.trips.len() == 2;
+    }
+    assert!(paired && separate);
+}
+
+#[test]
+fn v9_bag_keeps_its_invited_owner_and_only_returnees_rest() -> io::Result<()> {
+    let (c, mut w, a) = family();
+    let b = w.adopt("二宝", "sprout", &c).unwrap();
+    w.pack_meal(a, "berry", &c).unwrap();
+    w.invite(a).unwrap();
+    w.advance(START + 10, &c, false, false, 60, Some(b));
+    let back = w.journey(a).unwrap().returns;
+    w.advance(back, &c, false, true, 60, Some(b));
+    w.pack_portions(b, "berry", 2, &c).unwrap();
+    w.invite(b).unwrap();
+    let due = w.pet(b).unwrap().bag.as_ref().unwrap().ready_at;
+    let tmp = Temp::new();
+    fs::write(
+        tmp.0.join("save.json"),
+        serde_json::to_vec(&legacy_world(&w))?,
+    )?;
+    let store = Store::open(&tmp.0)?;
+    let (mut restored, _) = store.load()?;
+    assert_eq!(restored.pet(a).unwrap().next_trip, back + 1800);
+    assert!(restored.pet(a).unwrap().bag.is_none());
+    restored.advance(due, &c, false, false, 60, None);
+    let trip = restored.journey(b).unwrap();
+    assert!(trip.invited_by_player);
+    assert_eq!(trip.meals, 2);
+    assert!(!restored.away(a));
     Ok(())
 }
