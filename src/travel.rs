@@ -27,7 +27,6 @@ pub(crate) struct Encounter {
 #[derive(Deserialize)]
 pub(crate) struct Destination {
     pub name: String,
-    pub minutes: i64,
     pub region: String,
     growth: u32,
     bond: u8,

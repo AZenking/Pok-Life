@@ -14,50 +14,6 @@ fn pick<T>(owner: HWND, options: Vec<(String, Option<T>)>, choose: &mut Picker) 
 }
 
 impl App {
-    pub(super) fn return_menu(
-        &mut self,
-        mut choose: impl FnMut(HWND, &[(usize, &str)]) -> usize,
-    ) -> Result<(), String> {
-        let owner = self
-            .panel
-            .as_ref()
-            .map_or(self.controller.0, |p| p.window.0);
-        let visits: Vec<_> = self
-            .diary_of_selected()
-            .into_iter()
-            .filter(|e| e.kind == "trip")
-            .collect();
-        if visits.is_empty() {
-            return Err("这只伙伴还没有归来的旅行记录。".into());
-        }
-        let offset = self.session.content.utc_offset;
-        let options = visits
-            .into_iter()
-            .map(|e| {
-                (
-                    format!(
-                        "{} {} · {}",
-                        crate::clock::date(e.at, offset),
-                        crate::clock::time(e.at, offset),
-                        e.place
-                    ),
-                    Some(e),
-                )
-            })
-            .collect();
-        if let Some(e) = pick(owner, options, &mut choose) {
-            let text = e
-                .receipt
-                .as_deref()
-                .or(e.postcard.as_deref())
-                .unwrap_or(&e.text);
-            let mut rows: Vec<_> = text.lines().map(|line| (0, line)).collect();
-            rows.push((1, "读完了"));
-            choose(owner, &rows);
-        }
-        Ok(())
-    }
-
     pub(super) fn item_menu(
         &mut self,
         mut choose: impl FnMut(HWND, &[(usize, &str)]) -> usize,
@@ -288,7 +244,7 @@ impl App {
                 (w.coins / price).min(
                     1_000_000u32
                         .saturating_sub(w.quantity(&key))
-                        .saturating_sub(u32::from(w.packed.as_ref() == Some(&key))),
+                        .saturating_sub(w.reserved(&key)),
                 ),
             ),
             Trade::Sell => ("售出", w.available(&key)),

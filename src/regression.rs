@@ -122,6 +122,17 @@ fn staging_and_saved_travel_settle_once_across_restarts() {
         }
     }
     let due = session.world.trip.as_ref().unwrap().returns;
+    let drawn: u32 = session
+        .world
+        .trip
+        .as_ref()
+        .unwrap()
+        .haul
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|f| f.count)
+        .sum();
     assert!(session.world.away(pet));
     assert_eq!(session.world.quantity("berry"), 2);
     assert!(session.world.packed.is_none());
@@ -143,8 +154,9 @@ fn staging_and_saved_travel_settle_once_across_restarts() {
     assert!(reward.postcard.as_ref().unwrap().contains("分钟"));
     let total: u32 = again.world.inventory.values().sum();
     assert_eq!(
-        total, 4,
-        "one packed berry deducted, reward and supply berry returned once"
+        total,
+        2 + drawn,
+        "one packed berry deducted, saved random haul credited once"
     );
     assert_eq!(
         again
@@ -580,6 +592,7 @@ fn creek_journey_catches_up_offline_and_rewards_once() {
     }
     let active = world.trip.as_mut().unwrap();
     active.destination = Route::Creek;
+    active.haul = None; // v4 predates the random loot table.
     active.drawn = None;
     active.returns = active.departed + 40;
     let trip = active.clone();
@@ -738,6 +751,7 @@ fn empty_bag_cooking_invitation_and_old_prepared_save() {
     assert_eq!(w.quantity("bento"), 0);
     let returns = trip.returns;
     w.advance(returns, &c, false, true, 30, None);
+    w.inventory.entry("berry".into()).or_insert(1);
     let old_inventory = w.inventory.clone();
     w.advance(returns + 1, &c, false, true, 30, None);
     assert_eq!(old_inventory, w.inventory);
@@ -948,7 +962,7 @@ fn zero_berry_trip_returns_seed_for_all_five_uses_in_either_departure_mode() {
             let at = active.returns;
             let original = w.clone();
             w.advance(at + 86400, &c, false, true, 30, None);
-            if w.quantity("seed") == 0 {
+            if w.quantity("seed") != 1 || w.quantity("berry") != 1 {
                 continue;
             }
             let mut online = original;
@@ -1338,5 +1352,207 @@ fn all_hd_assets_load_through_the_runtime_decoder() -> io::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn habits_learn_at_intervals_and_survive_reload() -> io::Result<()> {
+    let (c, mut w, id) = family();
+    let dir = Temp::new();
+    let store = Store::open(&dir.0)?;
+    for i in 0..3 {
+        w.cursor = START + i * 65;
+        w.remember_stop(id, 7, &c);
+        w.remember_stop(id, 3, &c);
+        w.care(id, Care::Pet, &c).unwrap();
+    }
+    w.visit_owner(id, &c);
+    w.visit_owner(id, &c);
+    store.save(&w)?;
+    let p = store.load()?.0;
+    assert_eq!(p.pet(id).unwrap().favorite_zone(), Some(7));
+    assert_eq!(p.pet(id).unwrap().memory.corners[3], 0);
+    assert!(p.pet(id).unwrap().habits().contains("等你"));
+    assert!(p.diary.iter().any(|e| e.kind == "cozy_spot"));
+    assert_eq!(
+        p.diary
+            .iter()
+            .find(|e| e.kind == "visit_owner")
+            .unwrap()
+            .count,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn autonomous_invites_obey_sleep_cooldowns_and_quarrels() {
+    use crate::game::Together;
+    let (c, mut w, a) = family();
+    let b = w.adopt("团团", "sprout", &c).unwrap();
+    for p in &mut w.pets {
+        p.social = 100;
+        p.stats.social = 100.;
+        p.stats.energy = 90.;
+    }
+    for _ in 0..64 {
+        if w.wants_company(a, b).is_some() {
+            break;
+        }
+        w.cursor += 45;
+    }
+    assert!(matches!(w.wants_company(a, b), Some(Together::Play)));
+    w.pets[1].activity = Activity::Sleep;
+    assert!(w.wants_company(a, b).is_none());
+    w.pets[1].activity = Activity::Idle;
+    w.pets[1].stats.energy = 50.;
+    assert!(matches!(w.wants_company(a, b), Some(Together::Rest)));
+    w.quarrels.insert(format!("{a}:{b}"));
+    assert!(w.wants_company(a, b).is_none());
+    w.quarrels.clear();
+    w.together(a, b, Together::Rest, &c).unwrap();
+    w.pets.iter_mut().for_each(|p| p.activity = Activity::Idle);
+    w.cursor += 181;
+    assert!(w.wants_company(a, b).is_none());
+}
+
+#[test]
+fn portions_are_reserved_refundable_and_extend_an_outing() -> io::Result<()> {
+    let (c, mut w, id) = family();
+    w.protect("berry", &c).unwrap();
+    assert!(w.pack_portions("berry", 3, &c).is_err());
+    w.pack_portions("berry", 2, &c).unwrap();
+    assert_eq!(w.available("berry"), 0);
+    assert!(w.pack_portions("berry", 3, &c).is_err());
+    assert_eq!(w.portions, 2);
+    w.pack_meal("berry", &c).unwrap();
+    assert_eq!(w.quantity("berry"), 2);
+    w.unpack().unwrap();
+    w.protect("berry", &c).unwrap();
+    assert_eq!(w.quantity("berry"), 3);
+    let dir = Temp::new();
+    let store = Store::open(&dir.0)?;
+    let mut previous = 0;
+    for portions in 1..=3 {
+        let mut x = w.clone();
+        x.pack_portions("berry", portions, &c).unwrap();
+        x.invite(id).unwrap();
+        store.save(&x)?;
+        let (mut x, _) = store.load()?;
+        x.advance(x.ready_at, &c, false, false, 1800, None);
+        let t = x.trip.as_ref().unwrap();
+        assert_eq!(t.meals, portions);
+        assert_eq!(x.quantity("berry"), 3 - u32::from(portions));
+        assert!(t.returns - t.departed > previous);
+        previous = t.returns - t.departed;
+        assert_eq!(x.portions, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_finds_vary_and_are_preserved_once_after_selling_and_reload() -> io::Result<()> {
+    use std::collections::BTreeSet;
+    let (c, mut base, id) = family();
+    let other = base.adopt("毛毛", "sprout", &c).unwrap();
+    let mut grades = BTreeSet::new();
+    let mut counts = BTreeSet::new();
+    let mut empty = 0;
+    let mut checked_store = false;
+    for offset in 0..400 {
+        let mut w = base.clone();
+        w.cursor += offset;
+        w.pack_portions("berry", 3, &c).unwrap();
+        for t in w.ready_at..w.ready_at + 45 {
+            w.advance(t, &c, false, false, 30, None);
+            if w.trip.is_some() {
+                break;
+            }
+        }
+        let t = w.trip.clone().unwrap();
+        let haul = t.haul.clone().unwrap();
+        let mut offline = w.clone();
+        w.advance(t.returns, &c, false, false, 30, None);
+        offline.advance(t.returns + 3600, &c, false, true, 30, None);
+        assert_eq!(w.inventory, offline.inventory);
+        assert_eq!(w.specimens.len(), haul.len());
+        assert_eq!(
+            w.inventory.values().sum::<u32>(),
+            haul.iter().map(|f| f.count).sum::<u32>()
+        );
+        let notes = w
+            .diary
+            .iter()
+            .filter(|e| e.kind == "trip")
+            .collect::<Vec<_>>();
+        assert_eq!(notes.len(), t.party.len());
+        assert!(notes
+            .iter()
+            .all(|e| e.receipt.as_deref().unwrap().contains("树果 ×3")));
+        if haul.is_empty() {
+            empty += 1;
+            if w.eggs.is_empty() {
+                assert!(notes[0].receipt.as_ref().unwrap().contains("两手空空"));
+            }
+            continue;
+        }
+        let f = &haul[0];
+        grades.insert(f.grade);
+        counts.insert(f.count);
+        assert_eq!(w.specimens[&f.key].total, f.count);
+        if checked_store || t.party.len() != 2 || c.items[&f.key].sell == 0 {
+            continue;
+        }
+        for (a, b) in [(id, other), (other, id)] {
+            let e = notes.iter().find(|e| e.pet == a).unwrap();
+            assert!(e
+                .receipt
+                .as_ref()
+                .unwrap()
+                .contains(&w.pet(b).unwrap().name));
+        }
+        let dir = Temp::new();
+        let store = Store::open(&dir.0)?;
+        w.trade(crate::game::Trade::Sell, &f.key, f.count, &c)
+            .unwrap();
+        store.save(&w)?;
+        let (mut saved, _) = store.load()?;
+        saved.advance(t.returns + 7200, &c, false, true, 30, None);
+        assert_eq!(saved.quantity(&f.key), 0);
+        assert_eq!(saved.specimens[&f.key].total, f.count);
+        assert_eq!(saved.specimens[&f.key].best, f.grade);
+        checked_store = true;
+    }
+    assert!(checked_store && empty > 0 && empty < 400);
+    assert_eq!(grades.len(), 3);
+    assert_eq!(counts.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn v8_in_flight_keeps_its_promised_reward() -> io::Result<()> {
+    let (c, mut w, id) = family();
+    w.pack_meal("berry", &c).unwrap();
+    w.invite(id).unwrap();
+    w.advance(w.ready_at, &c, false, false, 30, None);
+    let trip = w.trip.as_ref().unwrap();
+    let due = trip.returns;
+    let key = trip.drawn.as_ref().unwrap().reward.clone();
+    let mut json = serde_json::to_value(&w).unwrap();
+    json["schema_version"] = 8.into();
+    for k in ["portions", "specimens"] {
+        json.as_object_mut().unwrap().remove(k);
+    }
+    for k in ["meals", "haul"] {
+        json["trip"].as_object_mut().unwrap().remove(k);
+    }
+    let dir = Temp::new();
+    let store = Store::open(&dir.0)?;
+    fs::write(dir.0.join("save.json"), serde_json::to_vec(&json)?)?;
+    let (mut w, _) = store.load()?;
+    assert_eq!(w.trip.as_ref().unwrap().returns, due);
+    w.advance(due + 30, &c, false, true, 30, None);
+    assert_eq!(w.inventory.values().sum::<u32>(), 4);
+    assert!(w.quantity(&key) > 0);
     Ok(())
 }

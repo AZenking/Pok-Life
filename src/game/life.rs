@@ -15,6 +15,11 @@ pub(crate) struct Memory {
     pub last_social: i64,
     pub partner: Option<u64>,
     pub in_bed: bool,
+    // Only coarse relative zones and four local-time bands. No screen data.
+    pub corners: [u8; 9],
+    pub routine: [u8; 4],
+    pub last_sighting: i64,
+    pub last_attention: i64,
 }
 
 #[cfg(any(windows, test))]
@@ -125,38 +130,159 @@ impl Pet {
         self.response = "回小屋趴一会儿，过会儿就回桌面。".into();
     }
 
-    // Only choose at action boundaries. Needs are settled once at the start.
-    pub(super) fn daily_activity(&mut self, now: i64) -> Option<&'static str> {
+    pub fn favorite_zone(&self) -> Option<usize> {
+        self.memory
+            .corners
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v >= 3)
+            .max_by_key(|(_, v)| **v)
+            .map(|(i, _)| i)
+    }
+
+    pub fn habits(&self) -> String {
+        let spot = self.favorite_zone().map_or("还在熟悉桌面", |i| {
+            [
+                "左上角",
+                "上方",
+                "右上角",
+                "左边",
+                "正中",
+                "右边",
+                "左下角",
+                "下方",
+                "右下角",
+            ][i]
+        });
+        let rhythm = self
+            .memory
+            .routine
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v >= 3)
+            .max_by_key(|(_, v)| **v)
+            .map_or("作息养成中", |(i, _)| {
+                ["夜里等你", "上午等你", "午后等你", "晚上等你"][i]
+            });
+        format!("{rhythm} · {spot}")
+    }
+
+    pub fn owner_interest(&self, now: i64, offset: i64) -> u8 {
+        let hour = crate::clock::civil(now, offset).3 as usize;
+        let learned = self.memory.routine[hour / 6].min(12);
+        let last = self.memory.last_care.max(self.memory.last_attention);
+        let waiting = if last == 0 {
+            0
+        } else {
+            now.saturating_sub(last).clamp(0, 3600) / 120
+        };
+        clamp_stat(
+            i32::from(self.attachment()) / 2
+                + self.stats.social as i32 / 3
+                + i32::from(learned) * 2
+                + waiting as i32,
+        )
+    }
+
+    // Only choose at action boundaries. Critical sleep, food and care take priority.
+    pub(super) fn daily_activity(
+        &mut self,
+        now: i64,
+        hour: usize,
+        raining: bool,
+    ) -> Option<&'static str> {
         if self.stats.satiety < 35. || now < self.memory.next_routine {
             return None;
         }
-        let roll = mix(self.id.rotate_left(17) ^ now as u64) % 100;
-        let clean = 37. + f64::from(self.tidiness()) * 0.4;
-        let event = if self.stats.cleanliness < clean && roll < 65 {
-            self.stats.cleanliness = (self.stats.cleanliness + 4.).min(100.);
-            self.activity = Activity::Groom;
-            self.until = now + 6;
-            self.response = "悄悄把乱糟糟的毛理顺了。".into();
-            "groom"
-        } else if now.saturating_sub(self.memory.last_drink) >= 600 && roll < 10 {
-            self.drink(now);
-            "drink"
-        } else if self.stats.health < 40. || self.stats.energy < 50. || roll == 11 {
-            self.go_home(now);
-            "home"
-        } else if self.stats.mood < 60.
-            && self.stats.energy > 60.
-            && roll < 20 + u64::from(self.active) / 2
-        {
-            self.stats.energy -= 3.;
-            self.stats.mood = (self.stats.mood + 5.).min(100.);
-            self.memory.partner = None;
-            self.activity = Activity::Play;
-            self.until = now + 6;
-            self.response = "自己找了个角落玩起了跳格子。".into();
-            "solo_play"
-        } else {
-            return None;
+        let random = mix(self.id.rotate_left(17) ^ now as u64);
+        let s = &self.stats;
+        let late = !(6..22).contains(&hour);
+        let clean = 45. + f64::from(self.tidiness()) * 0.45;
+        let drink = now.saturating_sub(self.memory.last_drink);
+        let learned = f64::from(self.memory.routine[hour / 6].min(12));
+        let mut best = (Activity::Idle, 58. + (random % 34) as f64);
+        let mut consider = |action: Activity, score: f64, salt: u64| {
+            let value = score + (mix(random ^ salt) % 31) as f64;
+            if value > best.1 {
+                best = (action, value);
+            }
+        };
+        if s.cleanliness < clean {
+            consider(Activity::Groom, 40. + clean - s.cleanliness, 1);
+        }
+        if self.memory.last_drink == 0 {
+            // Vary the first visit without blocking a manual drink after adoption.
+            consider(Activity::Drink, 36., 2);
+        } else if drink >= 600 {
+            consider(
+                Activity::Drink,
+                22. + (drink.min(2400) - 600) as f64 / 36.,
+                2,
+            );
+        }
+        if s.health < 45. || s.energy < 55. || raining {
+            consider(
+                Activity::Home,
+                if s.health < 40. {
+                    110.
+                } else {
+                    30. + (55. - s.energy).max(0.) + if raining { 10. } else { 0. }
+                },
+                3,
+            );
+        }
+        if s.energy > 60. && s.health >= 50. {
+            consider(
+                Activity::Play,
+                (100. - s.mood) * 0.6
+                    + f64::from(self.active) * 0.32
+                    + learned
+                    + if late { -15. } else { 5. },
+                4,
+            );
+        }
+        if s.energy < 72. || late || raining {
+            consider(
+                Activity::Rest,
+                (95. - s.energy) * 0.5
+                    + f64::from(self.laziness()) * 0.35
+                    + if late { 20. } else { 0. },
+                5,
+            );
+        }
+        self.memory.partner = None;
+        let event = match best.0 {
+            Activity::Groom => {
+                self.stats.cleanliness = (self.stats.cleanliness + 4.).min(100.);
+                self.activity = Activity::Groom;
+                self.until = now + 6;
+                self.response = "悄悄把乱糟糟的毛理顺了。".into();
+                "groom"
+            }
+            Activity::Drink => {
+                self.drink(now);
+                "drink"
+            }
+            Activity::Home => {
+                self.go_home(now);
+                "home"
+            }
+            Activity::Play => {
+                self.stats.energy -= 3.;
+                self.stats.mood = (self.stats.mood + 5.).min(100.);
+                self.activity = Activity::Play;
+                self.until = now + 6;
+                self.response = "自己找了个角落玩起了跳格子。".into();
+                "solo_play"
+            }
+            Activity::Rest => {
+                self.activity = Activity::Rest;
+                self.until = now + 18;
+                self.stats.energy = (self.stats.energy + 2.).min(100.);
+                self.response = "找个安静的地方坐一会儿。".into();
+                "quiet_rest"
+            }
+            _ => return None,
         };
         self.memory.next_routine = now + 180 + (mix(self.id ^ now as u64) % 120) as i64;
         Some(event)
@@ -174,7 +300,102 @@ pub(crate) enum Together {
 }
 
 #[cfg(any(windows, test))]
+impl Memory {
+    fn learn(scores: &mut [u8], index: usize) {
+        if scores[index] >= 24 {
+            for value in scores.iter_mut() {
+                *value /= 2;
+            }
+        }
+        scores[index] += 1;
+    }
+
+    pub(super) fn remember_care(&mut self, hour: usize) {
+        Self::learn(&mut self.routine, hour / 6);
+    }
+}
+
+#[cfg(any(windows, test))]
 impl World {
+    pub fn finish_play(&mut self, id: u64, event: &str, content: &Content) {
+        let Ok(p) = self.pet(id) else {
+            return;
+        };
+        if self.away(id) || !matches!(p.activity, Activity::Idle | Activity::Walk) {
+            return;
+        }
+        let p = self.pets.iter_mut().find(|p| p.id == id).unwrap();
+        let scared = event == "climb_scare";
+        p.stats.energy = (p.stats.energy - 1.).max(5.);
+        p.stats.mood = (p.stats.mood + if scared { 1. } else { 4. }).min(100.);
+        p.emotion = (p.emotion + if scared { -6. } else { 6. }).clamp(-100., 100.);
+        p.response = content.entry(event, &p.name, "桌面", self.cursor);
+        self.record(content, id, event, "桌面", false, None, self.cursor);
+    }
+
+    pub fn remember_stop(&mut self, id: u64, zone: usize, c: &Content) {
+        let Some(p) = self.pets.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        if zone >= 9 || (p.memory.last_sighting != 0 && self.cursor - p.memory.last_sighting < 45) {
+            return;
+        }
+        p.memory.last_sighting = self.cursor;
+        let previous = p.favorite_zone();
+        Memory::learn(&mut p.memory.corners, zone);
+        if previous != Some(zone) && p.favorite_zone() == Some(zone) {
+            self.record(c, id, "cozy_spot", "桌面", false, None, self.cursor);
+        }
+    }
+
+    pub fn visit_owner(&mut self, id: u64, c: &Content) {
+        let Some(p) = self.pets.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        if p.memory.last_attention != 0 && self.cursor - p.memory.last_attention < 600 {
+            return;
+        }
+        p.memory.last_attention = self.cursor;
+        p.response = "你忙你的，我就在旁边待一会儿。".into();
+        p.stats.social = (p.stats.social - 3.).max(0.);
+        self.record(c, id, "visit_owner", "桌面", false, None, self.cursor);
+    }
+
+    pub fn wants_company(&self, a: u64, b: u64) -> Option<Together> {
+        if a == b
+            || (self.packed.is_some() && self.cursor >= self.next_trip)
+            || !self.ready_to_greet(a)
+            || !self.ready_to_greet(b)
+        {
+            return None;
+        }
+        let key = format!("{}:{}", a.min(b), a.max(b));
+        if self.quarrels.contains(&key) {
+            return None;
+        }
+        let (p, q) = (self.pet(a).ok()?, self.pet(b).ok()?);
+        if [p, q].iter().any(|pet| {
+            pet.stats.health < 45.
+                || pet.stats.satiety < 40.
+                || (pet.memory.last_social != 0 && self.cursor - pet.memory.last_social < 300)
+        }) {
+            return None;
+        }
+        let affinity = self.relationships.get(&key).copied().unwrap_or(0);
+        let urge = (u64::from(p.social) + u64::from(q.social)) / 6
+            + (p.stats.social + q.stats.social) as u64 / 6
+            + u64::from(affinity) / 5;
+        let roll = mix(a.rotate_left(13) ^ b.rotate_left(27) ^ (self.cursor as u64 / 45)) % 100;
+        if roll >= urge {
+            return None;
+        }
+        Some(if p.stats.energy.min(q.stats.energy) < 60. {
+            Together::Rest
+        } else {
+            Together::Play
+        })
+    }
+
     pub fn raining(&self) -> bool {
         rain_event(mix((self.cursor / 1800) as u64))
     }

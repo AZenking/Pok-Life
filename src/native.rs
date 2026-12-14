@@ -1,8 +1,10 @@
 use crate::game::{eggs, Food};
+mod desktop_icons;
 mod explore;
 mod goods;
 mod icons;
 mod paint;
+mod play;
 mod quick;
 mod reaction;
 mod views;
@@ -346,6 +348,13 @@ const KITCHEN: usize = 138;
 const MARKET: usize = 139;
 const ITEMS: usize = 142;
 const RECEIPTS: usize = 143;
+const ALBUM: usize = 159;
+#[derive(PartialEq, Clone, Copy)]
+enum Reading {
+    Daily,
+    Trips,
+    Album,
+}
 const TOPMOST: usize = 144;
 const APPROACH: usize = 145;
 const FACILITIES: usize = 146;
@@ -363,6 +372,11 @@ const SWITCH_STEPS: usize = 157;
 const LAST_SLOT: usize = SLOT + eggs::CAPACITY - 1;
 const PICK: usize = 160;
 const PICK_EGG: usize = PICK + 3;
+const ICON_GAME: usize = 171;
+const LADDER_GAME: usize = 172;
+const ROPE_GAME: usize = 173;
+const FREE_PLAY: usize = 174;
+const STOP_GAME: usize = 175;
 
 struct Panel {
     window: Window,
@@ -895,11 +909,14 @@ struct App {
     started: Instant,
     smoke: Option<Smoke>,
     journal_page: usize,
+    reading: Reading,
     show_traits: bool,
     hatching: Option<(u64, Instant)>,
     foreground: (HWND, Option<String>),
     edges: Vec<explore::Ledge>,
     refresh_edges: Instant,
+    next_company: Instant,
+    play: play::Director,
     next_food_check: Instant,
 }
 
@@ -964,11 +981,14 @@ impl App {
             draws: 0,
             started: Instant::now(),
             journal_page: 0,
+            reading: Reading::Daily,
             show_traits: false,
             hatching: None,
             foreground: (null_mut(), None),
             edges: Vec::new(),
             refresh_edges: Instant::now(),
+            next_company: Instant::now() + Duration::from_secs(45),
+            play: play::Director::new(Instant::now()),
             next_food_check: Instant::now(),
         };
         if app.session.world.pets.is_empty() {
@@ -978,6 +998,7 @@ impl App {
     }
 
     fn page(&mut self, page: Page) -> io::Result<()> {
+        self.reading = Reading::Daily;
         self.journal_page = 0;
         let at = self.panel.take().and_then(|panel| unsafe {
             let window = panel.window.0;
@@ -1074,6 +1095,19 @@ impl App {
                 .items
                 .len()
                 .div_ceil(views::BAG_PER_PAGE)
+                .max(1),
+            Some(Page::Journal) if self.reading == Reading::Trips => self
+                .diary_of_selected()
+                .iter()
+                .filter(|e| e.kind == "trip")
+                .count()
+                .max(1),
+            Some(Page::Journal) if self.reading == Reading::Album => self
+                .session
+                .world
+                .specimens
+                .len()
+                .div_ceil(views::ALBUM_SIZE)
                 .max(1),
             Some(Page::Journal) => views::journal_pages(
                 &self
@@ -1189,6 +1223,19 @@ impl App {
                 self.page(Page::Status).map_err(sys)?;
             }
             PROFILE => self.show_traits = !self.show_traits,
+            ICON_GAME | LADDER_GAME | ROPE_GAME => {
+                let id = self.selection()?;
+                self.request_game(id, command, Instant::now())?
+            }
+            FREE_PLAY => {
+                self.session
+                    .setting(|s| s.desktop_play = !s.desktop_play)
+                    .map_err(sys)?;
+                if !self.session.settings.desktop_play {
+                    self.play.cancel(Instant::now());
+                }
+            }
+            STOP_GAME => self.play.cancel(Instant::now()),
             SOAP => {
                 if matches!(self.effect, Some(Effect::Bath { .. })) {
                     return Err("等洗完这次澡再换香皂吧。".into());
@@ -1397,7 +1444,20 @@ impl App {
             KITCHEN => self.meal_menu(false, menu)?,
             MARKET => self.market_menu(menu)?,
             ITEMS => self.item_menu(menu)?,
-            RECEIPTS => self.return_menu(menu)?,
+            RECEIPTS | ALBUM => {
+                let mode = if command == RECEIPTS {
+                    Reading::Trips
+                } else {
+                    Reading::Album
+                };
+                self.session.notice.clear();
+                self.reading = if self.reading == mode {
+                    Reading::Daily
+                } else {
+                    mode
+                };
+                self.journal_page = 0;
+            }
             EXIT => self.quit = true,
             HIDE => self
                 .session
@@ -1702,6 +1762,9 @@ impl App {
             }
             WM_LBUTTONDOWN => {
                 self.selected = Some(id);
+                if self.play.engaged(id) {
+                    self.play.cancel(Instant::now());
+                }
                 let animal = self.animals.get_mut(&id).unwrap();
                 animal.feedback = Instant::now() + Duration::from_millis(400);
                 if self.moving {
@@ -1815,8 +1878,8 @@ impl App {
         choose: impl FnOnce(HWND, &[(usize, &str)]) -> usize,
     ) -> Result<(), String> {
         enum Choice {
-            Pack(String),
-            Cook(String),
+            Pack(String, u8),
+            Cook(String, u8),
             Invite,
             Eat(Food),
             Place(Food),
@@ -1828,12 +1891,18 @@ impl App {
         let c = &self.session.content;
         let mut choices: Vec<(String, Choice, bool)> = Vec::new();
         if pack {
+            choices.push((
+                "共用行囊 · 1～3 份，食物越多，通常走得越久".into(),
+                Choice::Wait,
+                false,
+            ));
             if let Some(key) = &w.packed {
                 choices.push((
                     format!(
-                        "送{}出门 · 已装{}",
+                        "送{}出门 · 已装{} ×{}",
                         w.pet(id)?.name,
-                        c.items.get(key).map_or(key.as_str(), |i| i.name.as_str())
+                        c.items.get(key).map_or(key.as_str(), |i| i.name.as_str()),
+                        w.portions
                     ),
                     Choice::Invite,
                     true,
@@ -1842,11 +1911,11 @@ impl App {
                 choices.push(("撤包，退回食物".into(), Choice::Unpack, true));
             }
             for (key, item) in c.items.iter().filter(|(_, v)| v.travel) {
-                let count = w.available(key);
-                if count > 0 {
+                let count = w.available(key) + w.reserved(key);
+                for n in 1..=count.min(crate::game::MAX_MEALS.into()) as u8 {
                     choices.push((
-                        format!("装入{} · 可用 {count} 份", item.name),
-                        Choice::Pack(key.clone()),
+                        format!("装入{} ×{n} · 可用 {count} 份", item.name),
+                        Choice::Pack(key.clone(), n),
                         true,
                     ));
                 }
@@ -1898,9 +1967,18 @@ impl App {
                         String::new()
                     }
                 ),
-                Choice::Cook(key.clone()),
+                Choice::Cook(key.clone(), 1),
                 !missing,
             ));
+            if pack && key == "bento" {
+                for count in 2..=crate::game::MAX_MEALS {
+                    choices.push((
+                        format!("制作并装入朴素便当 ×{count} · 走得更久"),
+                        Choice::Cook(key.clone(), count),
+                        true,
+                    ));
+                }
+            }
         }
         let owner = self
             .panel
@@ -1915,7 +1993,10 @@ impl App {
         if picked == 0 {
             return Ok(());
         }
-        let (_, choice, _) = choices.remove(picked - 1);
+        let (_, choice, enabled) = choices.remove(picked - 1);
+        if !enabled {
+            return Ok(());
+        }
         if let Choice::Place(food) = choice {
             return self.care_for(id, Care::Feed(food), CareOrigin::Place);
         }
@@ -1924,11 +2005,13 @@ impl App {
         }
         self.session.notice = self.session.change(|w, c| match choice {
             Choice::Eat(_) | Choice::Place(_) => unreachable!(),
-            Choice::Pack(key) => w.pack_meal(&key, c),
-            Choice::Cook(key) => {
-                w.cook(&key, c)?;
+            Choice::Pack(key, n) => w.pack_portions(&key, n, c),
+            Choice::Cook(key, n) => {
+                for _ in 0..n {
+                    w.cook(&key, c)?;
+                }
                 if pack {
-                    w.pack_meal(&key, c)
+                    w.pack_portions(&key, n, c)
                 } else {
                     Ok(format!("做好一份{}，已放进背包。", c.items[&key].name))
                 }
@@ -2034,6 +2117,7 @@ impl App {
             .filter(|(id, a)| {
                 a.visible
                     && !self.hovering(**id)
+                    && !self.play.engaged(**id)
                     && a.explorer.can_greet()
                     && self.effect.as_ref().is_none_or(|e| e.id() != **id)
                     && self.drag.as_ref().is_none_or(|d| d.id != **id)
@@ -2042,6 +2126,30 @@ impl App {
             })
             .map(|(id, a)| (*id, a.foot))
             .collect();
+        // Friends can arrange to meet even if their paths never intersect.
+        if now >= self.next_company {
+            self.next_company = now + Duration::from_secs(45);
+            for (i, (a, at)) in neighbors.iter().enumerate() {
+                let area = work_area(*at).work;
+                for (b, other) in &neighbors[i + 1..] {
+                    if !(area.left..area.right).contains(&other.0)
+                        || !(area.top..area.bottom).contains(&other.1)
+                    {
+                        continue;
+                    }
+                    if settings.range > 0
+                        && (self.animals[a].home - self.animals[b].home).abs()
+                            > 2 * settings.range + 80
+                    {
+                        continue;
+                    }
+                    if let Some(action) = self.session.world.wants_company(*a, *b) {
+                        self.session.change(|w, c| w.together(*a, *b, action, c))?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         for (i, (a, at)) in neighbors.iter().enumerate() {
             if let Some((b, other)) = neighbors[i + 1..]
                 .iter()
@@ -2104,6 +2212,9 @@ impl App {
             .world
             .arrival(id, care, &self.session.content)?;
         let now = Instant::now();
+        if self.play.engaged(id) {
+            self.play.cancel(now);
+        }
         match care {
             Care::Feed(portion)
                 if origin != CareOrigin::Menu
@@ -2321,8 +2432,22 @@ impl App {
             (CLEAN, "打扫"),
             (HOME, "回小屋休息"),
             (PARTNERS, "邀请伙伴"),
+            (ICON_GAME, "玩桌面图标"),
+            (LADDER_GAME, "架梯子爬窗"),
+            (ROPE_GAME, "抛绳子爬窗"),
+            (
+                FREE_PLAY,
+                if self.session.settings.desktop_play {
+                    "关闭自主桌面玩耍"
+                } else {
+                    "开启自主桌面玩耍"
+                },
+            ),
             (HIDE, "隐藏"),
         ];
+        if self.play.engaged(id) {
+            items.insert(1, (STOP_GAME, "收起玩具"));
+        }
         if self
             .session
             .world
@@ -2456,7 +2581,7 @@ impl App {
         let pets = world.pets.len();
         let region = &theme.region;
         let pack_label = if world.trip.is_some() {
-            "旅行手记"
+            "途中来信"
         } else if world.packed.is_some() {
             "管理行囊"
         } else {
@@ -2547,6 +2672,8 @@ impl App {
                         .filter(|trip| trip.party.contains(&pet.id));
                     let action = if journey.is_some() {
                         "外出旅行中"
+                    } else if let Some(frame) = self.play.frame(pet.id) {
+                        frame.message
                     } else {
                         match self.effect.as_ref().filter(|effect| effect.id() == pet.id) {
                             Some(Effect::Feeding {
@@ -2609,9 +2736,10 @@ impl App {
                         ],
                         profile: self.show_traits.then(|| {
                             format!(
-                                "偏爱{} · {}次旅行",
+                                "偏爱{} · {}次旅行 · {}",
                                 if pet.likes_bell() { "铃铛" } else { "皮球" },
-                                pet.journeys
+                                pet.journeys,
+                                pet.habits()
                             )
                         }),
                         mood: pet.mood().into(),
@@ -2632,9 +2760,9 @@ impl App {
                             world.quantity("berry"),
                             world.mess.len(),
                             if world.packed.is_some() {
-                                "已准备"
+                                format!("{} 份", world.portions)
                             } else {
-                                "空"
+                                "空".to_string()
                             }
                         ),
                     };
@@ -2787,11 +2915,12 @@ impl App {
                     "外出旅行中，收到的消息可以在日记中查看。".into()
                 } else if let Some(key) = &world.packed {
                     format!(
-                        "{} · {}",
+                        "{} ×{} · {}",
                         content
                             .items
                             .get(key)
                             .map_or(key.as_str(), |v| v.name.as_str()),
+                        world.portions,
                         if world.invited.is_some() {
                             "正在整装"
                         } else {
@@ -2799,7 +2928,7 @@ impl App {
                         }
                     )
                 } else {
-                    "在「准备行囊」里选食物。树果用光也可以用常备口粮做便当。".into()
+                    "备好 1～3 份食物，伙伴会独自或结伴出发。带得越多，通常走得越久。".into()
                 };
                 let summary = items
                     .iter()
@@ -2813,6 +2942,74 @@ impl App {
                     .collect::<Vec<_>>()
                     .join("\r\n");
                 (views::Body::Bag { items, line }, summary)
+            }
+            Page::Journal if self.reading == Reading::Trips => {
+                let trips: Vec<_> = self
+                    .diary_of_selected()
+                    .into_iter()
+                    .filter(|e| e.kind == "trip")
+                    .collect();
+                let total = trips.len();
+                let index = self.journal_page.min(total.saturating_sub(1));
+                head.notice.clear();
+                head.kicker = format!("{region} · 旅行手记");
+                head.title = pet.map_or("旅行手记".into(), |p| format!("{}的旅行手记", p.name));
+                if let Some(entry) = trips.get(index) {
+                    head.line = format!(
+                        "{} {} 归来 · 第 {} / {} 篇",
+                        crate::clock::date(entry.at, offset),
+                        crate::clock::time(entry.at, offset),
+                        index + 1,
+                        total
+                    );
+                    let text = entry
+                        .receipt
+                        .as_deref()
+                        .or(entry.postcard.as_deref())
+                        .unwrap_or(&entry.text);
+                    (views::Body::Story(text.to_string()), text.to_string())
+                } else {
+                    head.line = "等第一趟旅程结束".into();
+                    let msg = "在背包里准备行囊，等伙伴独自或结伴出门。回来时，这里会多一篇手记。"
+                        .to_string();
+                    (views::Body::Empty(msg.clone()), msg)
+                }
+            }
+            Page::Journal if self.reading == Reading::Album => {
+                let pages = self.page_count();
+                let index = self.journal_page.min(pages - 1);
+                let mut finds: Vec<_> = world.specimens.iter().collect();
+                finds.sort_by_key(|(_, record)| std::cmp::Reverse(record.first));
+                head.portrait = None;
+                head.kicker = format!("{region} · 共同收藏");
+                head.title = "探索收藏".into();
+                head.line = format!(
+                    "共发现 {} 种 · 记录最佳品质 · 第 {} / {} 页",
+                    finds.len(),
+                    index + 1,
+                    pages
+                );
+                let cards = finds
+                    .into_iter()
+                    .skip(index * views::ALBUM_SIZE)
+                    .take(views::ALBUM_SIZE)
+                    .map(|(key, r)| {
+                        let item = content.items.get(key);
+                        views::Sample {
+                            icon: icons::for_item(item.map_or(key.as_str(), |i| i.icon.as_str())),
+                            name: item.map_or_else(|| key.clone(), |i| i.name.clone()),
+                            grade: r.best,
+                            total: r.total,
+                            date: crate::clock::date(r.first, offset),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let summary = cards
+                    .iter()
+                    .map(|s| format!("{} {} ×{}", s.name, crate::game::quality(s.grade), s.total))
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                (views::Body::Album(cards), summary)
             }
             Page::Journal => {
                 let entries = self.diary_of_selected();
@@ -3033,14 +3230,37 @@ impl App {
                 Page::Journal | Page::Dex => {
                     let (index, total) = match &body {
                         views::Body::Journal { page, .. } => *page,
+                        _ if page == Page::Journal => (self.journal_page, self.page_count()),
                         _ => (
                             self.journal_page,
                             content.species.len().div_ceil(views::DEX_PER_PAGE).max(1),
                         ),
                     };
+                    if page == Page::Journal {
+                        views::sync(
+                            w,
+                            RECEIPTS,
+                            true,
+                            Some(if self.reading == Reading::Trips {
+                                "生活日记"
+                            } else {
+                                "旅行手记"
+                            }),
+                        );
+                        views::sync(
+                            w,
+                            ALBUM,
+                            true,
+                            Some(if self.reading == Reading::Album {
+                                "生活日记"
+                            } else {
+                                "探索收藏"
+                            }),
+                        );
+                    }
                     views::sync(w, NEWER, index > 0, None);
                     views::sync(w, OLDER, index + 1 < total, None);
-                    views::sync(w, NEXT, pets > 1, None);
+                    views::sync(w, NEXT, pets > 1 && self.reading != Reading::Album, None);
                 }
                 Page::Settings => {
                     let on = |b: bool| if b { "开" } else { "关" };
@@ -3166,6 +3386,16 @@ impl App {
                 continue;
             };
             let away = world.away(pet.id);
+            if self.play.engaged(pet.id)
+                && (hide
+                    || away
+                    || settings.paused
+                    || !matches!(pet.activity, Activity::Idle | Activity::Walk)
+                    || self.effect.as_ref().is_some_and(|e| e.id() == pet.id)
+                    || self.drag.as_ref().is_some_and(|d| d.id == pet.id))
+            {
+                self.play.cancel(now);
+            }
             if away != animal.away {
                 animal.away = away;
                 animal.journey_started = Some(now);
@@ -3240,6 +3470,10 @@ impl App {
                 }
                 _ => pet.activity.pose(),
             };
+            let playing = self.play.frame(pet.id);
+            if let Some(f) = playing {
+                pose = f.pose;
+            }
             let dragging = self.drag.as_ref().filter(|d| d.id == pet.id);
             if dragging.is_some()
                 || (self.shortcuts.as_ref().is_some_and(|h| h.pet == pet.id)
@@ -3248,6 +3482,9 @@ impl App {
                 pose = Pose::Idle;
             }
             let mut drawn_foot = animal.foot;
+            if let Some(f) = playing {
+                drawn_foot.1 += f.bob;
+            }
             if pet.activity == Activity::Play
                 && effect.is_none()
                 && !settings.paused
@@ -3487,6 +3724,7 @@ impl App {
                 {
                     None
                 }
+                None if playing.is_some() => Some((Icon::Toy, playing.unwrap().message)),
                 None if animal.journey_started.is_some() => {
                     Some((Icon::Pack, if away { "出发啦" } else { "回来啦" }))
                 }
@@ -3609,9 +3847,16 @@ impl App {
                         .is_ok_and(|p| matches!(p.activity, Activity::Walk | Activity::Idle))
             })
         {
-            self.edges = explore::visible_edges();
+            let edges = explore::visible_edges();
+            if let Some(window) = explore::moving_window(&self.edges, &edges) {
+                for a in self.animals.values_mut().filter(|a| a.visible) {
+                    a.explorer.notice_window(window, now);
+                }
+            }
+            self.edges = edges;
             self.refresh_edges = now + Duration::from_millis(300);
         }
+        self.advance_play(now)?;
         self.move_companions();
         let owner = if self.session.settings.approach
             && !self.session.settings.paused
@@ -3623,7 +3868,8 @@ impl App {
             None
         };
         for (id, animal) in &mut self.animals {
-            if self.shortcuts.as_ref().is_some_and(|h| h.pet == *id)
+            if self.play.frame(*id).is_some()
+                || self.shortcuts.as_ref().is_some_and(|h| h.pet == *id)
                 || self.drag.as_ref().is_some_and(|d| d.id == *id)
                 || self
                     .gesture
@@ -3660,6 +3906,8 @@ impl App {
                     }
                     let before = animal.foot;
                     let was_exploring = animal.explorer.seeking();
+                    let visiting = animal.explorer.following();
+                    animal.explorer.favorite = pet.favorite_zone();
                     let energetic = pet.stats.energy > 55.
                         && pet.stats.health >= 50.
                         && pet.stats.satiety > 30.;
@@ -3672,10 +3920,28 @@ impl App {
                         walking: pet.activity == Activity::Walk,
                         edges: &self.edges,
                         owner,
-                        sociability: pet.attachment(),
+                        sociability: pet.owner_interest(
+                            self.session.world.cursor,
+                            self.session.content.utc_offset,
+                        ),
                         vigor: if energetic { pet.active } else { 0 },
                     };
                     animal.foot = animal.explorer.step(now, before, outing);
+                    if was_exploring && animal.explorer.arrived() {
+                        self.session.world.remember_stop(
+                            *id,
+                            explore::zone(animal.foot, area),
+                            &self.session.content,
+                        );
+                    }
+                    if visiting
+                        && animal.explorer.arrived()
+                        && owner.is_some_and(|p| {
+                            (p.0 - before.0).abs() <= 88 && (p.1 - before.1).abs() <= 88
+                        })
+                    {
+                        self.session.world.visit_owner(*id, &self.session.content);
+                    }
                     if was_exploring
                         && animal.explorer.arrived()
                         && self.session.world.can_forage(&self.session.content)
@@ -3820,6 +4086,8 @@ mod tests {
         app.session.world.pets[0].activity = Activity::Walk;
         let start = Instant::now();
         let mut landed = None;
+        // Keep this existing ledge-only scenario independent of random games.
+        let previous_play = std::mem::replace(&mut app.session.settings.desktop_play, false);
         for tick in 0..6000 {
             let now = start + Duration::from_millis(tick * 33);
             app.motion(now)?;
@@ -3835,6 +4103,7 @@ mod tests {
                 break;
             }
         }
+        app.session.settings.desktop_play = previous_play;
         let (now, old) =
             landed.expect("a roaming pet must discover a real window and rest on its ledge");
         checked(unsafe { MoveWindow(fixture.0, x + 17, y + 29, 400, 200, 0) } != 0)?;
@@ -4017,6 +4286,7 @@ mod tests {
         assert!(reloaded.settings.hidden);
         assert_eq!(reloaded.world.pet(id).unwrap().name, "测试伊布");
         assert_eq!(reloaded.world.quantity("berry"), 2);
+        play::exercise()?;
         check_hatching()?;
         quick::exercise_shortcuts()?;
         leaving_and_returning_are_visible()?;
@@ -4255,6 +4525,16 @@ mod tests {
         app.meal_menu(true, |_, items| {
             items
                 .iter()
+                .find(|(id, s)| *id > 0 && s.starts_with("制作并装入朴素便当 ×3"))
+                .unwrap()
+                .0
+        })
+        .map_err(io::Error::other)?;
+        assert_eq!(app.session.world.portions, 3);
+        assert_eq!(app.session.world.quantity("bento"), 1);
+        app.meal_menu(true, |_, items| {
+            items
+                .iter()
                 .find(|(_, label)| label.starts_with("送阿叶出门"))
                 .unwrap()
                 .0
@@ -4276,6 +4556,21 @@ mod tests {
         app.session.advance(back, true, 30, None)?;
         app.sync_animals(t + Duration::from_secs(3))?;
         assert!(app.animals[&id].visible);
+        app.command(JOURNAL)?;
+        app.command(RECEIPTS)?;
+        assert!(
+            matches!(&app.panel.as_ref().unwrap().view.body,views::Body::Story(text) if text.contains("朴素便当 ×3"))
+        );
+        app.command(ALBUM)?;
+        assert!(
+            matches!(&app.panel.as_ref().unwrap().view.body,views::Body::Album(cards) if cards.len()==app.session.world.specimens.len())
+        );
+        app.command(ALBUM)?;
+        assert!(matches!(
+            &app.panel.as_ref().unwrap().view.body,
+            views::Body::Journal { .. }
+        ));
+        app.command(BAG)?;
         app.session.world.inventory.insert("shell".into(), 2);
         for labels in [
             ["卖潮线扇贝", "取消"],
@@ -4567,7 +4862,10 @@ pub(crate) fn run(root: &Path, smoke: Option<(Smoke, u64)>) -> io::Result<()> {
                     wall,
                     true,
                     TRAVEL_SECONDS,
-                    app.effect.as_ref().map(Effect::id),
+                    app.effect
+                        .as_ref()
+                        .map(Effect::id)
+                        .or_else(|| app.play.actor()),
                 )?;
             }
             next_window = now;
@@ -4582,7 +4880,10 @@ pub(crate) fn run(root: &Path, smoke: Option<(Smoke, u64)>) -> io::Result<()> {
                     tick,
                     false,
                     TRAVEL_SECONDS,
-                    app.effect.as_ref().map(Effect::id),
+                    app.effect
+                        .as_ref()
+                        .map(Effect::id)
+                        .or_else(|| app.play.actor()),
                 )?;
             }
             if let Err(reason) = app.greet_neighbors(now) {
@@ -4615,8 +4916,11 @@ pub(crate) fn run(root: &Path, smoke: Option<(Smoke, u64)>) -> io::Result<()> {
                                 matches!(p.activity, Activity::Walk | Activity::Idle)
                             })
                 });
-        let pointer_active =
-            app.drag.is_some() || app.moving || app.effect.is_some() || animated_movement;
+        let pointer_active = app.play.active()
+            || app.drag.is_some()
+            || app.moving
+            || app.effect.is_some()
+            || animated_movement;
         if pointer_active && !last_pointer_active {
             next_motion = now;
         }
@@ -4801,6 +5105,8 @@ pub(crate) fn preview(out: &Path) -> io::Result<()> {
             (NURSERY, "2-nursery"),
             (BAG, "3-bag"),
             (JOURNAL, "4-journal"),
+            (RECEIPTS, "4-trips"),
+            (ALBUM, "4-album"),
             (DEX, "5-dex"),
             (SETTINGS, "6-settings"),
             (ADOPT, "7-adopt"),

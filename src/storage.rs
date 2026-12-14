@@ -21,6 +21,7 @@ pub(crate) struct Settings {
     pub topmost: bool,
     pub approach: bool,
     pub bubbles: bool,
+    pub desktop_play: bool,
     pub herbal: bool,
     pub hide_fullscreen: bool,
     pub hidden: bool,
@@ -44,6 +45,7 @@ impl Default for Settings {
             topmost: true,
             approach: true,
             bubbles: true,
+            desktop_play: true,
             herbal: false,
             hide_fullscreen: true,
             hidden: false,
@@ -245,6 +247,13 @@ fn decode(bytes: &[u8]) -> io::Result<World> {
         value["schema_version"] = serde_json::json!(SAVE_VERSION);
     }
     let mut world: World = serde_json::from_value(value).map_err(invalid)?;
+    if ver < 9 {
+        if let Some(trip) = &mut world.trip {
+            trip.haul = None;
+            trip.meals = 1;
+        }
+        world.portions = 1;
+    }
     if ver < 4 {
         use crate::travel::Route;
         for route in [Route::Meadow, Route::Creek] {
@@ -319,6 +328,15 @@ fn validate(w: &World) -> io::Result<()> {
         || !time(w.cursor)
         || !time(w.next_trip)
         || !time(w.ready_at)
+        || !(1..=crate::game::MAX_MEALS).contains(&w.portions)
+        || (w.packed.is_none() && w.portions != 1)
+        || w.packed.as_ref().is_some_and(|k| {
+            w.trip.is_some()
+                || w.inventory.get(k).copied().unwrap_or(0) > 1_000_000 - u32::from(w.portions)
+        })
+        || w.specimens
+            .values()
+            .any(|f| !time(f.first) || f.total == 0 || !(1..=3).contains(&f.best))
         || w.invited
             .is_some_and(|id| !ids.contains(&id) || w.packed.is_none() || w.trip.is_some())
         || w.pets.len() + w.eggs.len() > valid_pet_limit()
@@ -381,6 +399,8 @@ fn validate(w: &World) -> io::Result<()> {
             || [
                 p.memory.last_care,
                 p.memory.last_drink,
+                p.memory.last_sighting,
+                p.memory.last_attention,
                 p.memory.last_social,
                 p.memory.next_routine,
             ]
@@ -400,6 +420,15 @@ fn validate(w: &World) -> io::Result<()> {
         let party = t.party.iter().copied().collect::<BTreeSet<_>>();
         if t.id == 0
             || t.notes_written > 3
+            || !(1..=crate::game::MAX_MEALS).contains(&t.meals)
+            || t.haul.as_ref().is_some_and(|v| {
+                v.len() > 2
+                    || v.iter().any(|f| {
+                        f.key.is_empty()
+                            || !(1..=4).contains(&f.count)
+                            || !(1..=3).contains(&f.grade)
+                    })
+            })
             || t.id > w.serial
             || party.is_empty()
             || party.len() > 2

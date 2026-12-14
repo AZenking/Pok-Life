@@ -14,11 +14,11 @@ type Point = (i32, i32);
 
 #[derive(Clone, Copy)]
 pub(super) struct Ledge {
-    window: usize,
-    origin: i32,
-    left: i32,
-    right: i32,
-    y: i32,
+    pub(super) window: usize,
+    pub(super) origin: i32,
+    pub(super) left: i32,
+    pub(super) right: i32,
+    pub(super) y: i32,
 }
 
 #[derive(Default)]
@@ -156,6 +156,8 @@ pub(super) struct Explorer {
     speed: f64,
     facing: (f64, f64),
     tracking: bool,
+    pub(super) favorite: Option<usize>,
+    noticed: Option<(usize, Instant)>,
 }
 
 pub(super) fn towards(from: Point, to: Point, speed: f64) -> Point {
@@ -167,7 +169,29 @@ pub(super) fn towards(from: Point, to: Point, speed: f64) -> Point {
     )
 }
 
+// Normalize within the current monitor, including monitors with negative origins.
+pub(super) fn zone(foot: Point, area: RECT) -> usize {
+    let band =
+        |p: i32, min: i32, max: i32| ((p - min) * 3 / (max - min).max(1)).clamp(0, 2) as usize;
+    band(foot.0, area.left, area.right) + 3 * band(foot.1, area.top, area.bottom)
+}
+
+pub(super) fn moving_window(old: &[Ledge], new: &[Ledge]) -> Option<usize> {
+    new.iter()
+        .find(|edge| {
+            old.iter().any(|prev| {
+                prev.window == edge.window
+                    && ((prev.origin - edge.origin).abs() >= 18 || (prev.y - edge.y).abs() >= 18)
+            })
+        })
+        .map(|e| e.window)
+}
+
 impl Explorer {
+    pub(super) fn notice_window(&mut self, window: usize, now: Instant) {
+        self.noticed = Some((window, now + Duration::from_secs(18)));
+    }
+
     pub(super) fn new(id: u64, now: Instant) -> Self {
         Self {
             phase: Phase::Rest(now + Duration::from_millis(800 + id % 7 * 420)),
@@ -177,6 +201,8 @@ impl Explorer {
             speed: 0.,
             facing: (0., 0.),
             tracking: false,
+            favorite: None,
+            noticed: None,
             next_visit: now + Duration::from_secs(12),
         }
     }
@@ -192,9 +218,20 @@ impl Explorer {
     pub(super) fn interrupt(&mut self, now: Instant) {
         self.updated = now;
         self.tracking = false;
+        self.noticed = None;
         self.speed = 0.;
         self.remainder = (0., 0.);
         self.phase = Phase::Rest(now + Duration::from_secs(2));
+    }
+
+    pub(super) fn perch(&mut self, window: usize, offset: i32, now: Instant) {
+        self.interrupt(now);
+        self.phase = Phase::Watch {
+            window,
+            offset,
+            until: now + Duration::from_secs(7),
+            stroll_to: offset,
+        };
     }
 
     pub(super) fn drop_pet(&mut self) {
@@ -360,6 +397,30 @@ impl Explorer {
                     self.phase = Phase::Approach(now + Duration::from_secs(6));
                     self.next_visit = now + Duration::from_secs(90);
                     return foot;
+                }
+                if let Some((window, expires)) = self.noticed.take() {
+                    if now < expires && self.roll(100) < u64::from(curiosity) {
+                        if let Some(edge) = edges.iter().find(|e| e.window == window && usable(e)) {
+                            let x = (edge.left.max(left) + edge.right.min(right)) / 2;
+                            self.phase = Phase::Takeoff(Destination::Window {
+                                window,
+                                offset: x - edge.origin,
+                            });
+                            return foot;
+                        }
+                    }
+                }
+                if let Some(index) = self.favorite {
+                    if index != zone(foot, area) && self.roll(100) < 22 {
+                        let preferred =
+                            |n: usize, lo: i32, hi: i32| lo + ((n as i32 * 2 + 1) * (hi - lo)) / 6;
+                        let x = preferred(index % 3, area.left, area.right).clamp(left, right);
+                        let y = preferred(index / 3, area.top, area.bottom).clamp(top, bottom);
+                        if zone((x, y), area) == index {
+                            self.phase = Phase::Stroll((x, y));
+                            return foot;
+                        }
+                    }
                 }
                 if vigor > 0 && roll >= 100 - u64::from(curiosity) / 4 {
                     let side = if foot.0 - left < right - foot.0 {
@@ -579,6 +640,67 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moving_window_draws_attention_only_while_reachable() {
+        let area = RECT {
+            left: -1600,
+            right: 0,
+            top: 0,
+            bottom: 900,
+        };
+        assert_eq!(zone((-1530, 30), area), 0);
+        assert_eq!(zone((-800, 450), area), 4);
+        let edge = Ledge {
+            window: 17,
+            origin: -700,
+            left: -700,
+            right: -300,
+            y: 300,
+        };
+        assert_eq!(moving_window(&[edge], &[edge]), None);
+        let moved = moving_window(
+            &[Ledge {
+                origin: -830,
+                ..edge
+            }],
+            &[edge],
+        )
+        .unwrap();
+        let start = Instant::now();
+        let mut ex = Explorer::new(1, start);
+        ex.notice_window(moved, start);
+        let outing = Outing {
+            area,
+            home: -1200,
+            range: 0,
+            curiosity: 100,
+            walking: true,
+            edges: &[edge],
+            owner: None,
+            sociability: 0,
+            vigor: 0,
+        };
+        ex.step(start + Duration::from_secs(2), (-1200, 820), outing);
+        assert!(matches!(
+            ex.phase,
+            Phase::Takeoff(Destination::Window { window: 17, .. })
+        ));
+        ex.interrupt(start);
+        ex.notice_window(moved, start);
+        ex.step(
+            start + Duration::from_secs(3),
+            (-1200, 820),
+            Outing {
+                range: 120,
+                ..outing
+            },
+        );
+        assert!(!matches!(
+            ex.phase,
+            Phase::Takeoff(Destination::Window { .. })
+        ));
+    }
 
     #[test]
     fn pets_choose_independent_two_dimensional_paths_without_windows() {

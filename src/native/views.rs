@@ -136,10 +136,17 @@ pub(super) fn buttons(page: Page, tabs: bool) -> Vec<Button> {
             b(OLDER, "下一页", [515, 428, 69, 42], Plain, Some(Right)),
         ],
         Page::Journal => vec![
-            b(NEXT, "切换宠物", grid4(0, 432, 36), Plain, Some(Swap)),
-            b(RECEIPTS, "归来清单", grid4(1, 432, 36), Primary, Some(Pack)),
-            b(NEWER, "更新", grid4(2, 432, 36), Plain, Some(Left)),
-            b(OLDER, "更早", grid4(3, 432, 36), Plain, Some(Right)),
+            b(NEXT, "切换宠物", [16, 432, 112, 36], Plain, Some(Swap)),
+            b(
+                RECEIPTS,
+                "旅行手记",
+                [134, 432, 127, 36],
+                Primary,
+                Some(Pack),
+            ),
+            b(ALBUM, "探索收藏", [267, 432, 127, 36], Tool, Some(Trophy)),
+            b(NEWER, "上一页", [400, 432, 89, 36], Plain, Some(Left)),
+            b(OLDER, "下一页", [495, 432, 89, 36], Plain, Some(Right)),
         ],
         Page::Dex => vec![
             b(ADOPT, "领养", grid3(0, 436, 36), Primary, Some(Plus)),
@@ -311,8 +318,20 @@ pub(super) struct Choice {
     pub source: String,
 }
 
+pub(super) const ALBUM_SIZE: usize = 6;
+#[derive(Clone, PartialEq)]
+pub(super) struct Sample {
+    pub name: String,
+    pub icon: Icon,
+    pub grade: u8,
+    pub total: u32,
+    pub date: String,
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) enum Body {
+    Story(String),
+    Album(Vec<Sample>),
     Empty(String),
     Status(StatusBody),
     House(HouseBody),
@@ -541,6 +560,8 @@ unsafe fn draw_view(p: &Paint, v: &View, selected: usize) {
         Body::House(h) => house(p, &v.theme, h),
         Body::Bag { items, line } => bag(p, &v.theme, items, line),
         Body::Journal { notes, .. } => journal(p, &v.theme, notes),
+        Body::Story(text) => story(p, &v.theme, text),
+        Body::Album(cards) => album(p, &v.theme, cards),
         Body::Dex {
             cards,
             found,
@@ -939,6 +960,90 @@ unsafe fn bag(p: &Paint, t: &Theme, items: &[BagItem], line: &str) {
         }
     }
     bubble(p, t, line, rect(16, 382, 568, 40));
+}
+
+unsafe fn story(p: &Paint, t: &Theme, text: &str) {
+    let pal = &t.palette;
+    let (title, body) = text.split_once('\n').unwrap_or(("归来手记", text));
+    let paper = mix(0xfff4d5, pal.card.0, 72);
+    p.frame(rect(16, 174, 568, 244), pal.frame.0, paper);
+    for x in (24..570).step_by(12) {
+        p.fill(rect(x, 180, 7, 3), pal.bars[(x as usize / 12) % 4].0);
+    }
+    p.icon(Icon::Postcard, 34, 194, 3, pal.ink.0);
+    p.text(title, rect(78, 189, 482, 36), 19, 700, pal.ink.0, LEFT);
+    p.fill(rect(34, 232, 532, 1), pal.line.0);
+    if let Some((story, loot)) = body.split_once("\n\n") {
+        let (meal, story) = story.split_once('\n').unwrap_or(("", story));
+        p.text(meal, rect(36, 238, 528, 22), 14, 600, pal.muted.0, LEFT);
+        p.para(story, rect(36, 264, 528, 69), 15, pal.ink.0);
+        p.round(rect(30, 336, 540, 72), 8, mix(pal.soft.0, paper, 120));
+        p.icon(Icon::Pack, 42, 356, 3, pal.ink.0);
+        p.para(loot, rect(86, 343, 476, 62), 13, pal.ink.0);
+    } else {
+        p.para(body, rect(36, 243, 528, 166), 15, pal.ink.0);
+    }
+}
+
+unsafe fn album(p: &Paint, t: &Theme, cards: &[Sample]) {
+    let pal = &t.palette;
+    if cards.is_empty() {
+        p.card(rect(16, 174, 568, 236), pal.line.0, pal.card.0);
+        p.icon(Icon::Trophy, 278, 214, 4, pal.ink.0);
+        p.text(
+            "把旅途中捡到的宝贝收在这里",
+            rect(30, 268, 540, 30),
+            17,
+            700,
+            pal.ink.0,
+            CENTER,
+        );
+        p.text(
+            "第一次带回来就会自动记录，用掉或卖掉也会留在收藏里。",
+            rect(30, 306, 540, 26),
+            14,
+            400,
+            pal.muted.0,
+            CENTER,
+        );
+        return;
+    }
+    for (i, f) in cards.iter().enumerate() {
+        let x = 16 + (i % 2) as i32 * 288;
+        let y = 174 + (i / 2) as i32 * 83;
+        p.card(rect(x, y, 280, 76), pal.line.0, pal.card.0);
+        p.round(rect(x + 12, y + 13, 50, 50), 10, pal.soft.0);
+        p.icon(f.icon, x + 22, y + 23, 3, pal.ink.0);
+        p.text(
+            &f.name,
+            rect(x + 74, y + 9, 130, 26),
+            16,
+            700,
+            pal.ink.0,
+            LEFT,
+        );
+        let tint = match f.grade {
+            3 => pal.gold.0,
+            2 => pal.accent.0,
+            _ => pal.line.0,
+        };
+        p.chip(
+            crate::game::quality(f.grade),
+            x + 214,
+            y + 13,
+            20,
+            mix(tint, pal.card.0, 112),
+            pal.ink.0,
+        );
+        p.text(
+            &format!("{} 初见  ·  累计 ×{}", f.date, f.total),
+            rect(x + 74, y + 39, 202, 24),
+            13,
+            400,
+            pal.muted.0,
+            LEFT,
+        );
+    }
 }
 
 unsafe fn journal(p: &Paint, t: &Theme, notes: &[Note]) {

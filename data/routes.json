@@ -1,7 +1,6 @@
 {
   "meadow": {
     "name": "家附近的草地",
-    "minutes": 30,
     "sunny": [
       {
         "note": "meadow_flower",
@@ -42,7 +41,6 @@
   },
   "creek": {
     "name": "林间浅溪",
-    "minutes": 40,
     "sunny": [
       {
         "note": "creek_pool",
@@ -70,7 +68,6 @@
   },
   "woodland": {
     "name": "林间小路",
-    "minutes": 45,
     "sunny": [
       {
         "note": "woodland_a",
@@ -108,7 +105,6 @@
   },
   "lake": {
     "name": "宁静湖泊",
-    "minutes": 50,
     "sunny": [
       {
         "note": "lake_a",
@@ -146,7 +142,6 @@
   },
   "coast": {
     "name": "海边小镇",
-    "minutes": 60,
     "sunny": [
       {
         "note": "coast_a",
@@ -183,7 +178,6 @@
   },
   "cave": {
     "name": "古老山洞",
-    "minutes": 65,
     "sunny": [
       {
         "note": "cave_a",
@@ -225,7 +219,6 @@
   },
   "forest": {
     "name": "神秘森林",
-    "minutes": 75,
     "sunny": [
       {
         "note": "forest_a",
@@ -263,7 +256,6 @@
   },
   "ruins": {
     "name": "高山遗迹",
-    "minutes": 95,
     "sunny": [
       {
         "note": "ruins_a",
@@ -295,7 +287,6 @@
   },
   "market": {
     "name": "宝可梦集市",
-    "minutes": 70,
     "sunny": [
       {
         "note": "market_a",

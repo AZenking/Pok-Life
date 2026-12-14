@@ -341,6 +341,29 @@ impl Bitmap {
     }
 }
 
+// Draw the shell-supplied HICON into our own off-screen surface only.
+pub(crate) fn icon_pixels(icon: HICON, size: i32) -> io::Result<Vec<u8>> {
+    let bitmap = Bitmap::new(size, size)?;
+    unsafe {
+        let len = (size * size * 4) as usize;
+        std::ptr::write_bytes(bitmap.bits, 0, len);
+        checked(DrawIconEx(bitmap.dc, 0, 0, icon, size, size, 0, null_mut(), DI_NORMAL) != 0)?;
+        GdiFlush();
+        let mut pixels = std::slice::from_raw_parts(bitmap.bits, len).to_vec();
+        if pixels.chunks_exact(4).all(|p| p[3] == 0) {
+            // Legacy AND/XOR icons have no alpha channel. Compare a white matte.
+            checked(PatBlt(bitmap.dc, 0, 0, size, size, WHITENESS) != 0)?;
+            checked(DrawIconEx(bitmap.dc, 0, 0, icon, size, size, 0, null_mut(), DI_NORMAL) != 0)?;
+            GdiFlush();
+            let white = std::slice::from_raw_parts(bitmap.bits, len);
+            for (p, w) in pixels.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
+                p[3] = if p[..3] == w[..3] { 255 } else { 0 };
+            }
+        }
+        Ok(pixels)
+    }
+}
+
 impl Drop for Bitmap {
     fn drop(&mut self) {
         unsafe {
