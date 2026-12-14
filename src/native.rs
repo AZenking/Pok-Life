@@ -33,6 +33,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -575,8 +576,42 @@ fn child(
     }
 }
 
+fn configure_menu_font() {
+    if std::env::var_os("POKELIFE_UI_FONT").is_none() {
+        return;
+    }
+    static CONFIGURED: OnceLock<()> = OnceLock::new();
+    CONFIGURED.get_or_init(|| unsafe {
+        let mut metrics: NONCLIENTMETRICSW = std::mem::zeroed();
+        metrics.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+        if SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            metrics.cbSize,
+            &mut metrics as *mut _ as _,
+            0,
+        ) == 0
+        {
+            return;
+        }
+
+        let face = paint::ui_font_face();
+        let name = &mut metrics.lfMenuFont.lfFaceName;
+        name.fill(0);
+        let length = face.len().saturating_sub(1).min(name.len() - 1);
+        name[..length].copy_from_slice(&face[..length]);
+        SystemParametersInfoW(
+            SPI_SETNONCLIENTMETRICS,
+            metrics.cbSize,
+            &mut metrics as *mut _ as _,
+            SPIF_SENDCHANGE,
+        );
+    });
+}
+
 fn menu(owner: HWND, items: &[(usize, &str)]) -> usize {
     unsafe {
+        // TrackPopupMenu uses Wine's system menu font, not the custom GDI font used by Paint.
+        configure_menu_font();
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return 0;

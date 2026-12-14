@@ -1,0 +1,117 @@
+name: Build and package
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked
+      - run: python tools/package_pixels.py --install
+      - run: python tools/package_windows.py
+      - name: Check native layered-window scenarios
+        shell: pwsh
+        run: |
+          $env:POKELIFE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'pokelife-ci'
+          foreach ($case in @('static','walk','sleep','hidden')) {
+            & .\target\release\pokelife-probe.exe --smoke-play $case 3
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PokeLife-Windows
+          path: bin/PokeLife-Windows.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  macos:
+    name: macOS Apple Silicon package
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned cross-compilation tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm_archive="$RUNNER_TEMP/llvm-mingw.tar.xz"
+          wine_archive="$RUNNER_TEMP/wine-devel.tar.xz"
+          curl --fail --location --retry 3 \
+            https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-macos-universal.tar.xz \
+            --output "$llvm_archive"
+          echo 'cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa  '"$llvm_archive" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf "$llvm_archive" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+          curl --fail --location --retry 3 \
+            https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.23/wine-devel-11.23-macos-x64.tar.xz \
+            --output "$wine_archive"
+          echo '65b8b5c9a3efce2c9048e3f1210d2e16800266fd641b4ed608a74332fad23a40  '"$wine_archive" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/wine"
+          tar -xJf "$wine_archive" -C "$RUNNER_TEMP/wine"
+          test -x "$RUNNER_TEMP/wine/Wine Devel.app/Contents/Resources/wine/bin/wine"
+          echo "$RUNNER_TEMP/llvm-mingw/bin" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$RUNNER_TEMP/llvm-mingw/bin/x86_64-w64-mingw32-clang" >> "$GITHUB_ENV"
+      - name: Install Rust cross target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-pc-windows-gnullvm --toolchain stable
+      - name: Install and verify bundled game assets
+        run: python3 tools/package_pixels.py --install
+      - name: Cross-compile the Windows x64 game
+        run: rustup run stable cargo build --locked --release --target x86_64-pc-windows-gnullvm
+      - name: Assemble the Apple Silicon app and distributable zip
+        run: |
+          python3 tools/package_macos.py \
+            --exe target/x86_64-pc-windows-gnullvm/release/pokelife-probe.exe \
+            --wine-app "$RUNNER_TEMP/wine/Wine Devel.app" \
+            --llvm-bin "$RUNNER_TEMP/llvm-mingw/x86_64-w64-mingw32/bin" \
+            --output-dir "$RUNNER_TEMP/pokelife-macos-output" \
+            --revision "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PokeLife-macOS-Apple-Silicon
+          path: ${{ runner.temp }}/pokelife-macos-output/PokeLife-macOS-*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release packages
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs:
+      - windows
+      - macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PokeLife-Windows
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: PokeLife-macOS-Apple-Silicon
+          path: release
+      - name: Create or update release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" release/* --title "$tag" --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi
