@@ -11,19 +11,16 @@ PokéLife 是在 **Windows 10/11 x64** 上本地运行的桌宠。伙伴会在�
 | Windows 成品 `PokeLife-Windows.zip` | 整包解压，双击 `Play-PokeLife.cmd`。保留脚本旁的 `private_assets` |
 | GitHub 下载源码或 `git clone` | 在 Windows 安装 Rust 工具链和 Python 3.10+，双击项目根目录的 `Play-PokeLife.cmd`。首次运行自动解压素材，再编译启动 |
 | 自行打包 Windows 版 | 在源码根目录执行 `python tools/package_windows.py`，直接得到含 151 只素材的 `bin/PokeLife-Windows.zip` |
+| Mac 本地试玩版 | 解压 `PokeLife-macOS-<提交号>.zip`，将 `PokeLife.app` 放进个人「应用程序」目录。更新步骤见 [Mac 打包与安装](docs/macOS打包与安装.md) |
 | 已有早期版本 | 更新源码并重新编译。旧程序可能要求同时安装立体模型，无法单独识别 2D 素材 |
 
 仓库根目录的 `PokeLife_开发准备包.zip`、`Preview-Eevee.cmd` 和 `tools/prepare_eevee.py` 属于早期预研或单角色测试。请使用当前源码根目录的启动脚本。
 
-### 在 Mac 上下载或自行打包
+### 在 Mac 上打包和更新
 
-当前仓库没有原生 macOS 桌宠。`src/main.rs` 只在 Windows 上编译桌面窗口和 `--play` 入口。macOS 上编译成功、运行测试或生成素材，都不会得到桌宠窗口。若自行移植了 `.app`，需要在移植版中实现界面和素材加载，并把 `private_assets/hd` 放到移植版实际读取的位置。
+Mac 试玩版用 Wine 运行 Windows x64 桌宠，Apple 芯片的 Mac 还需 Rosetta。用 Rust 交叉编译后，把程序、Wine 和仓库自带的 151 只素材装入同一个 `.app`。直接在 macOS 上运行默认的 `cargo build` 只会得到命令行入口。
 
-Mac 上可以在源码根目录运行以下命令，解压并校验 151 只素材，供移植版使用。要体验本仓库的桌面交互，请在 Windows 环境运行。
-
-```sh
-python3 tools/package_pixels.py --install
-```
+完整流程见 [Mac 打包与安装](docs/macOS打包与安装.md)，包括中文字体、旧存档备份、安装后验收和快捷菜单排查。只需解压素材到源码目录时，可运行 `python3 tools/package_pixels.py --install`。
 
 ### 素材安装与排查
 

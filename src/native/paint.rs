@@ -3,7 +3,7 @@
 
 use super::wide;
 use crate::theme::{Layer, Theme, HEADER_H, HEADER_W};
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::OnceLock};
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
     Graphics::Gdi::*,
@@ -83,6 +83,19 @@ pub(super) const LEFT: u32 = DT_LEFT;
 pub(super) const CENTER: u32 = DT_CENTER;
 pub(super) const RIGHT: u32 = DT_RIGHT;
 
+pub(super) fn ui_font_face() -> &'static [u16] {
+    static FACE: OnceLock<Vec<u16>> = OnceLock::new();
+    FACE.get_or_init(|| {
+        let family = std::env::var("POKELIFE_UI_FONT").unwrap_or_default();
+        let family = family.trim();
+        wide(if family.is_empty() {
+            "Microsoft YaHei UI"
+        } else {
+            family
+        })
+    })
+}
+
 /// SAFETY for all methods: `dc` must be a valid device context for the painter's lifetime.
 impl Paint {
     pub fn new(dc: HDC) -> Self {
@@ -97,7 +110,6 @@ impl Paint {
         if let Some((_, f)) = fonts.iter().find(|(k, _)| *k == (size, weight)) {
             return *f;
         }
-        let face = wide("Microsoft YaHei UI");
         let font = unsafe {
             CreateFontW(
                 -size,
@@ -113,7 +125,7 @@ impl Paint {
                 0,
                 CLEARTYPE_QUALITY as u32,
                 0,
-                face.as_ptr(),
+                ui_font_face().as_ptr(),
             )
         };
         fonts.push(((size, weight), font));

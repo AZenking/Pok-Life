@@ -453,7 +453,7 @@ pub(super) unsafe fn layout(w: HWND, dpi: u32, page: Page) {
         0,
         CLEARTYPE_QUALITY as u32,
         0,
-        wide("Microsoft YaHei UI").as_ptr(),
+        paint::ui_font_face().as_ptr(),
     );
     for id in [NAME_INPUT, ADOPT_LIST] {
         let child = GetDlgItem(w, id);
