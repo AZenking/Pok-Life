@@ -4322,6 +4322,12 @@ mod tests {
         }
         app.inputs()?;
         assert!(app.animals[&id].feedback > Instant::now());
+        // Complete the synthetic click so the gesture releases mouse capture.
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+        }
+        app.inputs()?;
+        app.inputs()?; // Drain WM_CAPTURECHANGED posted by ReleaseCapture.
         // Opening the profile must also load the portrait of an off-screen pet.
         app.images.clear();
         app.command(STATUS)?;
