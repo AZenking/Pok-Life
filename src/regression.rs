@@ -1233,6 +1233,34 @@ fn older_saves_keep_pets_and_failed_hatching_keeps_the_egg() -> io::Result<()> {
 }
 
 #[test]
+fn pixel_pack_works_without_models_even_with_a_saved_model_preference() -> io::Result<()> {
+    let temp = Temp::new();
+    let dir = temp.0.join("bulbasaur");
+    let pixel = dir.join("pixel");
+    write_animation_fixture(&pixel, false)?;
+    fs::write(
+        dir.join("asset.json"),
+        r#"{"species":{"dex":1,"name":"测试","source":"local","sprite":"bulbasaur","activity":42,"sociability":50,"appetite":50}}"#,
+    )?;
+    let mut content = Content::default();
+    assert!(content.load_hd(&temp.0).is_empty());
+    let root = &content.hd["bulbasaur"];
+    for prefer_pixel in [true, false] {
+        assert!(AnimationSet::load_hd(root, prefer_pixel)?.pixel_art());
+    }
+    assert_eq!(
+        AnimationSet::portrait(root)?.pixels,
+        AnimationSet::portrait(&pixel)?.pixels
+    );
+    write_animation_fixture(&dir, true)?;
+    assert!(!AnimationSet::load_hd(root, false)?.pixel_art());
+    assert!(AnimationSet::load_hd(root, true)?.pixel_art());
+    fs::write(pixel.join("walk.plf"), b"broken")?;
+    assert!(!AnimationSet::load_hd(root, true)?.pixel_art());
+    Ok(())
+}
+
+#[test]
 fn hd_library_prefers_local_frames_and_keeps_fallbacks_on_corruption() -> io::Result<()> {
     let temp = Temp::new();
     let dir = temp.0.join("bulbasaur");

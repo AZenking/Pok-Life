@@ -182,6 +182,35 @@ def bake_steps(source, dest, record):
     )
 
 
+def indexed_path(root, entry):
+    # The supplied inventory was exported on Windows.
+    path = (root / entry["相对路径"].replace("\\", "/")).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError(path)
+    return path
+
+
+def source_file(root, entry):
+    path = indexed_path(root, entry)
+    if path.stat().st_size != int(entry["字节大小"]):
+        raise ValueError(f"Invalid indexed file: {entry['相对路径']}")
+    return path
+
+
+def portrait(source, dest):
+    # Resize once in premultiplied space, before the game reads this small thumbnail.
+    with Image.open(source) as png:
+        art = png.convert("RGBA")
+        art = art.crop(art.getbbox()).convert("RGBa")
+        art.thumbnail((128, 128), Image.Resampling.LANCZOS)
+        pixels = np.array(art, copy=True)
+    pixels[:, :, :3] = np.minimum(pixels[:, :, :3], pixels[:, :, 3:4])
+    data = struct.pack(
+        "<4s7I", b"PLF2", art.width, art.height, 1, 1, 1000, art.width // 2, art.height
+    )
+    dest.write_bytes(data + pixels[:, :, [2, 1, 0, 3]].tobytes())
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("index", type=Path)
@@ -191,16 +220,25 @@ def main():
     root = args.index.resolve().parent
     table = gen1_data.species_table()
     with args.index.open(encoding="utf-8-sig", newline="") as fp:
-        sheets = {
-            int(r["图鉴编号"]): r for r in csv.DictReader(fp) if r["素材分类"] == "2D多动作-PNG"
-        }
+        rows = list(csv.DictReader(fp))
+    sheets = {int(r["图鉴编号"]): r for r in rows if r["素材分类"] == "2D多动作-PNG"}
+    cards = {int(r["图鉴编号"]): r for r in rows if r["素材分类"] == "HOME-3D静态-PNG"}
+    if not sheets:
+        raise SystemExit("No 2D sheets found in the selected index.")
     for n in args.ids or sorted(sheets):
         record = sheets[n]
-        source = (root / record["相对路径"]).resolve()
-        if not source.is_relative_to(root):
-            raise ValueError(source)
-        key = table[n][0]
-        bake_steps(source, args.out / key / "pixel", record)
+        key, species = table[n]
+        dest = args.out / key
+        bake_steps(indexed_path(root, record), dest / "pixel", record)
+        if n in cards:
+            portrait(source_file(root, cards[n]), dest / "card.plf")
+        # Preserve model revisions and provenance when updating a mixed library.
+        info = dest / "asset.json"
+        if not info.exists():
+            species["source"] = "本地八向像素 · " + species["name"]
+            manifest = dict(species=species, source=record["GitHub原文件"],
+                            card=cards.get(n, {}).get("GitHub原文件"))
+            info.write_bytes(json.dumps(manifest, ensure_ascii=False).encode("utf-8"))
         print(n, key, flush=True)
 
 

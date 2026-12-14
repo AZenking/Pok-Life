@@ -860,12 +860,7 @@ fn species_art<'a>(
         let art = match (id, content.species.get(id)) {
             _ if content.hd.contains_key(id) => {
                 let dir = &content.hd[id];
-                let loaded = if pixel {
-                    AnimationSet::load(&dir.join("pixel")).or_else(|_| AnimationSet::load(dir))
-                } else {
-                    AnimationSet::load(dir)
-                };
-                loaded.unwrap_or_else(|error| {
+                AnimationSet::load_hd(dir, pixel).unwrap_or_else(|error| {
                     notices.push(format!("{id} 高清素材不可用：{error}"));
                     AnimationSet::original(false)
                 })
@@ -2470,7 +2465,10 @@ impl App {
                 .content
                 .hd
                 .get(&pet.species)
-                .is_some_and(|root| root.join("pixel/walk.plf").is_file())
+                .is_some_and(|root| {
+                    AnimationSet::check(root).is_ok()
+                        && AnimationSet::check(&root.join("pixel")).is_ok()
+                })
             {
                 items.insert(
                     2,

@@ -167,7 +167,13 @@ impl Content {
                 {
                     return Err(io::Error::other("物种信息无效或容量不足"));
                 }
-                crate::sprite::AnimationSet::check(&path)?;
+                crate::sprite::AnimationSet::check(&path).or_else(|model_error| {
+                    if path.join("pixel").is_dir() {
+                        crate::sprite::AnimationSet::check(&path.join("pixel"))
+                    } else {
+                        Err(model_error)
+                    }
+                })?;
                 Ok(species)
             };
             match load() {

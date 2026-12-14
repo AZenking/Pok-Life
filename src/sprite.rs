@@ -357,13 +357,27 @@ impl AnimationSet {
         Ok(())
     }
 
+    /// A saved preference can outlive one of the two optional animation sets.
+    #[cfg(any(windows, test))]
+    pub fn load_hd(root: &Path, prefer_pixel: bool) -> io::Result<Self> {
+        let pixel = root.join("pixel");
+        let (first, second) = if prefer_pixel {
+            (pixel.as_path(), root)
+        } else {
+            (root, pixel.as_path())
+        };
+        Self::load(first).or_else(|_| Self::load(second))
+    }
+
     /// Load the supplied portrait or the first forward-facing idle frame.
     pub fn portrait(root: &Path) -> io::Result<Frame> {
         let card = root.join("card.plf");
         let path = if card.is_file() {
             card
+        } else if !root.join("idle.plf").is_file() && root.join("pixel/idle.plf").is_file() {
+            root.join("pixel/idle.plf")
         } else {
-            root.join(format!("{}.plf", Pose::Idle.file()))
+            root.join("idle.plf")
         };
         if fs::metadata(&path)?.len() > MAX_CLIP {
             return Err(io::Error::new(

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import cv2
 import gen1_data
+from bake_steps import bake_steps, indexed_path, portrait, source_file
 import moderngl as gl
 import numpy as np
 from PIL import Image
@@ -657,27 +658,6 @@ class Baker:
                         f.write(cv2.cvtColor(dest, cv2.COLOR_RGBA2BGRA).tobytes())
 
 
-def source_file(root, entry):
-    path = (root / entry["相对路径"]).resolve()
-    if not path.is_relative_to(root) or path.stat().st_size != int(entry["字节大小"]):
-        raise ValueError(f"Invalid indexed file: {entry['相对路径']}")
-    return path
-
-
-def portrait(source, dest):
-    # Resize once in premultiplied space, before the game reads this small thumbnail.
-    with Image.open(source) as png:
-        art = png.convert("RGBA")
-        art = art.crop(art.getbbox()).convert("RGBa")
-        art.thumbnail((128, 128), Image.Resampling.LANCZOS)
-        pixels = np.array(art)
-    pixels[:, :, :3] = np.minimum(pixels[:, :, :3], pixels[:, :, 3:4])
-    data = struct.pack(
-        "<4s7I", b"PLF2", art.width, art.height, 1, 1, 1000, art.width // 2, art.height
-    )
-    dest.write_bytes(data + cv2.cvtColor(pixels, cv2.COLOR_RGBA2BGRA).tobytes())
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("index", type=Path)
@@ -731,12 +711,8 @@ def main():
             else:
                 baker.bake(path, dest, animation)
         if n in sheets:
-            from bake_steps import bake_steps
-
             sheet = sheets[n]
-            path = (root / sheet["相对路径"]).resolve()
-            if not path.is_relative_to(root):
-                raise ValueError(path)
+            path = indexed_path(root, sheet)
             bake_steps(path, dest / "pixel", sheet)
         if n in cards:
             portrait(source_file(root, cards[n]), dest / "card.plf")
