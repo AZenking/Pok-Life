@@ -236,6 +236,24 @@ impl Layer {
         self.present(Some(position))
     }
 
+    // Ask Windows to paint just the wallpaper. No screen or Explorer pixels are read.
+    pub fn wallpaper(&mut self, pos: (i32, i32), side: i32) -> io::Result<()> {
+        let bitmap = self.surface(side, side)?;
+        unsafe {
+            checked(SetViewportOrgEx(bitmap.dc, -pos.0, -pos.1, null_mut()) != 0)?;
+            let painted = PaintDesktop(bitmap.dc);
+            SetViewportOrgEx(bitmap.dc, 0, 0, null_mut());
+            checked(painted != 0)?;
+            GdiFlush();
+            for px in std::slice::from_raw_parts_mut(bitmap.bits, (side * side * 4) as usize)
+                .chunks_exact_mut(4)
+            {
+                px[3] = 255;
+            }
+        }
+        self.present(Some(pos))
+    }
+
     fn surface(&mut self, width: i32, height: i32) -> io::Result<&mut Bitmap> {
         if self
             .bitmap

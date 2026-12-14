@@ -9,23 +9,28 @@ const LEAVE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    Wake,
     Feed,
     Pet,
     Bath,
     Status,
 }
 
-const BUTTONS: [(Action, Icon, &str, u32); 4] = [
+type Button = (Action, Icon, &'static str, u32);
+const BUTTONS: [Button; 4] = [
     (Action::Feed, Icon::Bowl, "喂食", 0xffddb0),
     (Action::Pet, Icon::Heart, "抚摸", 0xffc9d5),
     (Action::Bath, Icon::Bath, "洗澡", 0xbfe6ff),
     (Action::Status, Icon::Book, "状态", 0xc4ebcf),
 ];
+const ASLEEP: [Button; 2] = [(Action::Wake, Icon::Star, "唤醒", 0xffdc82), BUTTONS[3]];
 
 struct Arc {
     origin: (i32, i32),
     size: (i32, i32),
-    buttons: [RECT; 4],
+    buttons: Vec<RECT>,
+    actions: &'static [Button],
+    below: bool,
     dpi: i32,
 }
 
@@ -34,13 +39,17 @@ fn contains(r: RECT, (x, y): (i32, i32)) -> bool {
 }
 
 impl Arc {
-    fn new(body: RECT, area: Area) -> Self {
+    fn new(body: RECT, area: Area, asleep: bool) -> Self {
+        let actions: &[Button] = if asleep { &ASLEEP } else { &BUTTONS };
         let work = area.work;
         let dpi = (area.dpi as i32)
             .clamp(96, 288)
             .min(((work.right - work.left) * 96 / 220).max(1));
         let px = |n: i32| (n * dpi + 48) / 96;
-        let size = (px(216), px(90));
+        let size = (
+            px(54 * actions.len() as i32),
+            px(if asleep { 62 } else { 90 }),
+        );
         let x = ((body.left + body.right - size.0) / 2)
             .clamp(work.left, (work.right - size.0).max(work.left));
         let above = body.top - size.1 - px(5);
@@ -52,12 +61,16 @@ impl Arc {
         } else {
             above
         };
-        let buttons = std::array::from_fn(|i| {
-            let outer = matches!(i, 0 | 3);
-            let top = if outer == below { 4 } else { 33 };
-            rect(px(3 + i as i32 * 54), px(top), px(48), px(54))
-        });
+        let buttons = (0..actions.len())
+            .map(|i| {
+                let outer = matches!(i, 0 | 3);
+                let top = if asleep || outer == below { 4 } else { 33 };
+                rect(px(3 + i as i32 * 54), px(top), px(48), px(54))
+            })
+            .collect();
         Arc {
+            actions,
+            below,
             origin: (x, y),
             size,
             buttons,
@@ -69,7 +82,7 @@ impl Arc {
         self.buttons
             .iter()
             .position(|r| contains(*r, point))
-            .map(|i| BUTTONS[i].0)
+            .map(|i| self.actions[i].0)
     }
 
     fn draw(&self, layer: &mut Layer, step: u8, hot: Option<Action>) -> io::Result<()> {
@@ -77,16 +90,12 @@ impl Arc {
         let px = |n: i32| (n * self.dpi + 48) / 96;
         layer.draw_overlay(self.size, self.origin, |dc| unsafe {
             let p = Paint::new(dc);
-            for (r, (action, icon, label, tint)) in self.buttons.iter().zip(BUTTONS) {
+            for (r, &(action, icon, label, tint)) in self.buttons.iter().zip(self.actions) {
                 let w = r.right - r.left;
                 let h = r.bottom - r.top;
                 let middle = (self.size.0 - w) / 2;
                 let x = middle + ((r.left - middle) as f32 * t).round() as i32;
-                let start_y = if self.buttons[0].top > self.buttons[1].top {
-                    self.size.1 - h
-                } else {
-                    0
-                };
+                let start_y = if !self.below { self.size.1 - h } else { 0 };
                 let y = start_y + ((r.top - start_y) as f32 * t).round() as i32;
                 let active = hot == Some(action);
                 let ink = 0x243b3a;
@@ -138,6 +147,7 @@ struct Menu {
 }
 
 pub(super) struct Hover {
+    asleep: bool,
     pub(super) pet: u64,
     open_at: Instant,
     last_inside: Instant,
@@ -172,7 +182,7 @@ impl Hover {
             if now < self.open_at {
                 return Ok(true);
             }
-            let arc = Arc::new(body, area);
+            let arc = Arc::new(body, area, self.asleep);
             self.menu = Some(Menu {
                 layer: Layer::new(arc.origin)?,
                 arc,
@@ -223,6 +233,7 @@ impl App {
         self.smoke.is_none()
             && !self.moving
             && self.drag.is_none()
+            && self.gesture.is_none()
             && !self.session.settings.hidden
             && !self.session.settings.focus
             && self.effect.as_ref().is_none_or(|e| e.id() != id)
@@ -235,6 +246,11 @@ impl App {
     pub(super) fn hover_pet(&mut self, id: u64, now: Instant) {
         if !self.hovering(id) {
             self.shortcuts = Some(Hover {
+                asleep: self
+                    .session
+                    .world
+                    .pet(id)
+                    .is_ok_and(|p| p.activity == Activity::Sleep),
                 pet: id,
                 open_at: now + DWELL,
                 last_inside: now,
@@ -248,7 +264,15 @@ impl App {
             return Ok(());
         };
         let id = hover.pet;
-        if !self.can_hover(id) || unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) } < 0 {
+        if !self.can_hover(id)
+            || hover.asleep
+                != self
+                    .session
+                    .world
+                    .pet(id)
+                    .is_ok_and(|p| p.activity == Activity::Sleep)
+            || unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) } < 0
+        {
             self.shortcuts = None;
             return Ok(());
         }
@@ -291,6 +315,7 @@ impl App {
                 }
                 self.selected = Some(id);
                 let care = match action {
+                    Action::Wake => return self.command(WAKE),
                     Action::Feed => Care::Feed(Food::Kibble),
                     Action::Bath => Care::Bath,
                     Action::Status => return self.command(STATUS),
@@ -324,6 +349,7 @@ fn arc_stays_on_screen_at_corners_and_high_dpi() {
                         screen: work,
                         dpi,
                     },
+                    false,
                 );
                 let (left, top) = arc.origin;
                 assert!(left >= work.left && left + arc.size.0 <= work.right);
@@ -397,6 +423,7 @@ pub(super) fn exercise_shortcuts() -> io::Result<()> {
         assert_eq!(app.selected, Some(second));
         assert!(app.shortcuts.is_none());
         match action {
+            Action::Wake => unreachable!(),
             Action::Feed => {
                 assert!(matches!(app.effect,Some(Effect::Feeding{id,..}) if id==second))
             }
@@ -407,6 +434,46 @@ pub(super) fn exercise_shortcuts() -> io::Result<()> {
         app.effect = None;
     }
     let now = Instant::now();
+    app.session.world.pets[1].activity = Activity::Sleep;
+    let window = app.animals[&second].layer.hwnd;
+    app.input_pet(window, WM_LBUTTONDOWN, 0)?;
+    let press = app.gesture.as_ref().unwrap().pressed;
+    app.hold_to_drag(press + Duration::from_millis(150));
+    assert!(app.drag.is_none());
+    app.hold_to_drag(press + Duration::from_millis(310));
+    assert_eq!(app.drag.as_ref().unwrap().id, second);
+    app.sync_animals(press + Duration::from_millis(320))?;
+    assert_eq!(app.animals[&second].pose, Pose::Sleep);
+    app.input_pet(window, WM_LBUTTONUP, 0)?;
+    app.inputs()?;
+    assert!(app.drag.is_none());
+    assert_eq!(
+        app.session.world.pet(second).unwrap().activity,
+        Activity::Sleep
+    );
+    app.hover_pet(second, now);
+    let pet = &app.animals[&second];
+    let h = app.shortcuts.as_mut().unwrap();
+    h.update(
+        now + DWELL + OPEN,
+        pet.body,
+        work_area(pet.foot),
+        pet.foot,
+        true,
+    )?;
+    let m = h.menu.as_ref().unwrap();
+    assert_eq!(m.arc.actions, ASLEEP);
+    let b = m.arc.buttons[0];
+    let at = (((b.top + b.bottom) / 2) << 16 | ((b.left + b.right) / 2)) as LPARAM;
+    unsafe {
+        SendMessageW(m.layer.hwnd, WM_LBUTTONDOWN, 0, at);
+        SendMessageW(m.layer.hwnd, WM_LBUTTONUP, 0, at);
+    }
+    app.inputs()?;
+    assert_eq!(
+        app.session.world.pet(second).unwrap().activity,
+        Activity::Wake
+    );
     app.hover_pet(first, now);
     app.hover_pet(second, now);
     assert!(app.hovering(second));

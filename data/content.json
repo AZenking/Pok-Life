@@ -94,6 +94,8 @@
     "map_discovery":"{name} 长大了一点。以后出门，也有机会去{place}探险了。",
     "icon_game":"{name} 借了一个图标的影子，揉成小球踢了几脚，又送了回去。",
     "ladder_game":"{name} 支好小木梯，一格一格爬到窗沿上看风景。",
+    "flight_game":"{name} 从窗底轻轻起飞，绕了个弯落在窗沿上。",
+    "coil_game":"{name} 贴紧了道具，一缩一伸挪到了窗沿上。",
     "rope_game":"{name} 甩出绳钩，晃晃悠悠地爬上了窗沿。",
     "climb_scare":"{name} 往下一看，吓得一哆嗦，还是跳回了熟悉的地方。",
     "cozy_spot":"{name} 又绕回了喜欢的角落，坐下看了一会儿风景。",

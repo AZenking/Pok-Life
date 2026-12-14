@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+contents="$(cd "$(dirname "$0")/.." && pwd -P)"
+game="$contents/Resources/Game"
+wine="$contents/Resources/Runtime/Wine Devel.app/Contents/Resources/wine/bin/wine"
+support="$HOME/Library/Application Support/PokeLife"
+mkdir -p "$support/Data"
+export WINEPREFIX="$support/Wine" WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
+export POKELIFE_DATA_DIR="Z:$support/Data" POKELIFE_UI_FONT='Heiti SC'
+cd "$game"
+exec >> "$support/launch.log" 2>&1
+bridge="$(mktemp -d "$support/desktop.XXXXXX")"
+export POKELIFE_DESKTOP="Z:$bridge"
+"$contents/MacOS/Desktop" "$bridge" "$$" &
+exec "$wine" "$game/pokelife.exe" --play

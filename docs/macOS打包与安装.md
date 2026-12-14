@@ -4,7 +4,7 @@ Mac 试玩版将 Windows x64 桌宠、Wine 和仓库自带的 151 只 2D 素材�
 
 ## 从源码更新 Mac 包
 
-先准备 Rust 和 rustup、LLVM MinGW、Python 3.10+ 及一个可用的 Mac 试玩包。下面复用已安装版的启动器、应用信息和 Wine 运行环境，游戏程序与素材均取自当前工作区。首次在另一台机器打包时，可以先解压一份已验证的 Mac 试玩包，把下面的 `template` 改成它的路径。旧包若缺少字体设置或运行环境，应先换用完整的模板。
+先准备 Rust 和 rustup、LLVM MinGW、Python 3.10+、Xcode 命令行工具及一个可用的 Mac 试玩包。下面复用已安装版的应用信息和 Wine 运行环境。启动器、桌面辅助程序、游戏和素材均取自当前工作区。首次在另一台机器打包时，可以先解压一份已验证的 Mac 试玩包，把下面的 `template` 改成它的路径。默认使用打包机器的处理器架构编译辅助程序。
 
 在仓库根目录打开终端。确保 `cargo`、`rustup`、`x86_64-w64-mingw32-clang`、`llvm-windres`、`llvm-ar` 在 PATH 中。Apple 芯片机器可用 `arch -x86_64 /usr/bin/true` 检查 Rosetta。首次准备交叉编译目标时运行 `rustup target add x86_64-pc-windows-gnullvm`。
 
@@ -32,7 +32,7 @@ file "$exe"
 
 ### 2. 组装应用并校验压缩包
 
-这段命令在独立目录里构建。它只取模板里的启动器、Info.plist 和 Wine，避免把旧游戏和个人存档放进新包。素材校验调用项目的 [package_pixels.py](../tools/package_pixels.py)，核对压缩包 SHA-256、151 个物种及 1,661 个文件。
+这段命令在独立目录里构建。它只取模板里的 Info.plist 和 Wine，避免把旧游戏和个人存档放进新包。素材校验调用项目的 [package_pixels.py](../tools/package_pixels.py)，核对压缩包 SHA-256、151 个物种及 1,661 个文件。
 
 ```bash
 (
@@ -40,7 +40,7 @@ file "$exe"
   test -f "$exe"
   base="$template/Contents"
   test -x "$base/Resources/Runtime/Wine Devel.app/Contents/Resources/wine/bin/wine"
-  grep -q 'POKELIFE_UI_FONT' "$base/MacOS/PokeLife"
+  grep -q 'POKELIFE_UI_FONT' tools/macos/PokeLife
   grep -q 'POKELIFE_UI_FONT' src/native/paint.rs
   grep -q 'paint::ui_font_face' src/native/views.rs
   mkdir -p bin
@@ -48,8 +48,10 @@ file "$exe"
   app="$stage/PokeLife.app"
   game="$app/Contents/Resources/Game"
   mkdir -p "$app/Contents/MacOS" "$game"
-  install -m 755 "$base/MacOS/PokeLife" "$app/Contents/MacOS/PokeLife"
+  install -m 755 tools/macos/PokeLife "$app/Contents/MacOS/PokeLife"
+  swiftc -O tools/macos/Desktop.swift -o "$app/Contents/MacOS/Desktop"
   install -m 644 "$base/Info.plist" "$app/Contents/Info.plist"
+  plutil -replace NSAppleEventsUsageDescription -string "玩桌面图标时，读取 Finder 的图标位置和文件类型。不会更改文件。" "$app/Contents/Info.plist"
   plutil -replace CFBundleVersion -string "$(git rev-list --count HEAD)" "$app/Contents/Info.plist"
   plutil -lint "$app/Contents/Info.plist"
   ditto "$base/Resources/Runtime" "$app/Contents/Resources/Runtime"
@@ -80,7 +82,9 @@ file "$exe"
 |---|---|
 | 中文变成方框，标题栏却正常 | 检查包内 `Contents/MacOS/PokeLife` 是否导出了 `POKELIFE_UI_FONT='Heiti SC'`，并确认重新编译的程序读取该变量。 |
 | 出现代用外观 | 在应用上右键「显示包内容」，确认 `Contents/Resources/Game/private_assets/hd/ditto/pixel/idle.plf` 等文件存在。旧启动器若切换到源码目录，那里残留的素材目录可能会优先加载。 |
-| 点击喂食、抚摸或洗澡没有动画 | 等快捷菜单完全展开，在同一按钮上按下并松开。点「状态」查看回应。熟睡时这三项照顾都会被拒绝，醒来后再试。清醒且愿意进食时，快捷喂食会先在旁边放下基础口粮。 |
+| 点击喂食、抚摸或洗澡没有动画 | 等菜单展开后在同一按钮上按下并松开。睡着时点「唤醒」，醒来后再喂食。点「状态」可以查看回应。只想挪位置时，按住宠物约 0.3 秒后拖动，松手继续睡。 |
+| 找不到可爬的窗口 | 将普通窗口移出全屏，露出窗底，并在窗口上方留约 110 像素。确认包内有 `Contents/MacOS/Desktop`，且桌宠运行时辅助程序也在运行。 |
+| 没有可玩的图标 | 在桌面露出几个图标，右键宠物选「玩桌面图标」。首次需允许访问 Finder，可在「系统设置 → 隐私与安全性 → 自动化」检查。Mac 按文件类型取系统图标，缩略图和自定义图标可能与原图不同。借走时星标临时盖住图案，归还或取消后消失。 |
 | 点击「状态」也没打开窗口 | 试右键宠物选「状态」，检查窗口是否已打开。若两种方式都失败，查看 `~/Library/Application Support/PokeLife/launch.log` 末尾的错误。 |
 
 程序把 Wine 环境放在 `~/Library/Application Support/PokeLife/Wine`，通过 `POKELIFE_DATA_DIR` 将存档指到同级的 `Data`。分享安装包只需发送上面生成的 ZIP。

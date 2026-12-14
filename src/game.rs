@@ -477,13 +477,33 @@ impl World {
         self.journey(id).is_some()
     }
 
+    pub fn wake(&mut self, id: u64) -> Result<(), String> {
+        if self.away(id) {
+            return Err("宠物还在旅行。".into());
+        }
+        let pet = self
+            .pets
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or("找不到这只宠物。")?;
+        if pet.activity != Activity::Sleep {
+            return Err("已经醒着啦。".into());
+        }
+        pet.memory.in_bed = false;
+        pet.memory.awake_until = self.cursor + 120;
+        pet.activity = Activity::Wake;
+        pet.until = self.cursor + 1;
+        pet.response = "听到你叫我啦！".into();
+        Ok(())
+    }
+
     pub fn arrival(&self, id: u64, action: Care, content: &Content) -> Result<(), String> {
         let pet = self.pet(id)?;
         if self.away(id) {
             return Err("宠物还在旅行。".into());
         }
         if pet.activity == Activity::Sleep && !matches!(action, Care::Sleep) {
-            return Err("睡着了，醒来再试。".into());
+            return Err("睡着了，悬停或右键点「唤醒」后再试。".into());
         }
         match action {
             Care::Feed(food) => {
@@ -607,6 +627,7 @@ impl World {
             }
             Care::Sleep => {
                 pet.memory.in_bed = true;
+                pet.memory.awake_until = 0;
                 pet.activity = Activity::Sleep;
                 pet.until = now + 30;
                 pet.response = "在床上睡下了。".into();
@@ -1234,7 +1255,8 @@ impl World {
                 } else {
                     pet.until = to + 15;
                 }
-            } else if stats.energy <= 31.0 || (stats.energy < nap_threshold && stats.satiety > 40.0)
+            } else if to >= pet.memory.awake_until
+                && (stats.energy <= 31.0 || (stats.energy < nap_threshold && stats.satiety > 40.0))
             {
                 pet.activity = Activity::Sleep;
                 pet.until = to + 30;

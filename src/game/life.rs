@@ -15,6 +15,7 @@ pub(crate) struct Memory {
     pub last_social: i64,
     pub partner: Option<u64>,
     pub in_bed: bool,
+    pub awake_until: i64,
     // Only coarse relative zones and four local-time bands. No screen data.
     pub corners: [u8; 9],
     pub routine: [u8; 4],

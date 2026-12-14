@@ -69,6 +69,24 @@ fn family() -> (Content, World, u64) {
 }
 
 #[test]
+fn waking_allows_care_without_granting_energy_or_preventing_later_sleep() {
+    let (content, mut world, id) = family();
+    world.pets[0].stats.energy = 12.;
+    world.care(id, Care::Sleep, &content).unwrap();
+    assert!(world.care(id, Care::Pet, &content).is_err());
+    world.wake(id).unwrap();
+    assert!(!world.pets[0].memory.in_bed);
+    assert_eq!(world.pets[0].stats.energy, 12.);
+    assert!(world.wake(id).is_err());
+    world.advance(START + 5, &content, false, false, 30, None);
+    world.care(id, Care::Pet, &content).unwrap();
+    world.advance(START + 90, &content, false, false, 30, None);
+    assert_ne!(world.pets[0].activity, Activity::Sleep);
+    world.advance(START + 150, &content, false, false, 30, None);
+    assert_eq!(world.pets[0].activity, Activity::Sleep);
+}
+
+#[test]
 fn feeding_commits_once_and_rejection_keeps_inventory() {
     let (content, mut world, pet) = family();
     assert!(world.adopt("", "sprout", &content).is_err());

@@ -80,14 +80,21 @@ impl Director {
             std::thread::Builder::new()
                 .name("desktop-icon".into())
                 .spawn(move || {
-                    let _ = tx.send(desktop_icons::pick(bounds, seed));
+                    let _ = tx.send(desktop_icons::request(bounds, seed, manual));
                 })
                 .map_err(|e| e.to_string())?,
         );
         self.pending = Some(Pending {
             actor: id,
             result,
-            until: now + Duration::from_secs(3),
+            until: now
+                + Duration::from_secs(
+                    if manual && std::env::var_os("POKELIFE_DESKTOP").is_some() {
+                        20
+                    } else {
+                        3
+                    },
+                ),
             manual,
         });
         Ok(())
@@ -174,7 +181,7 @@ impl App {
         }
         let pet = self.session.world.pet(id)?;
         let roll = self.play.roll();
-        let climb = Climb::choose(
+        let mut climb = Climb::choose(
             bounds,
             &self.edges,
             roll,
@@ -183,6 +190,10 @@ impl App {
             pet.sensitivity(),
         )
         .ok_or("请把一个普通窗口还原，顶部留出桌宠站立的空间，再试一下。")?;
+        climb.style = self.climb_style(id, now);
+        if climb.style == Style::Fly {
+            climb.shy = false;
+        }
         self.begin_game(id, bounds, ActivityPlan::Climb(climb), now)
     }
 
@@ -291,7 +302,12 @@ impl App {
             }
             if !self.play.active() {
                 if p.manual {
-                    self.session.notice = "没有够得着的图标。露出几个桌面图标再试试。".into();
+                    self.session.notice = if std::env::var_os("POKELIFE_DESKTOP").is_some() {
+                        "请允许 Finder 自动化，并露出几个桌面图标再试。"
+                    } else {
+                        "没有够得着的图标。露出几个桌面图标再试试。"
+                    }
+                    .into();
                     self.page(Page::Status)?;
                 } else {
                     let _ = self.start_game(p.actor, LADDER_GAME, now, false);
@@ -317,7 +333,16 @@ impl App {
         let animal = self.animals.get_mut(&id).unwrap();
         let r = limits(animal, self.session.settings.range);
         let old = game.bounds;
-        if (r.left, r.top, r.right, r.bottom) != (old.left, old.top, old.right, old.bottom) {
+        // Wine reports small changes as the macOS Dock animates.
+        if [
+            r.left - old.left,
+            r.top - old.top,
+            r.right - old.right,
+            r.bottom - old.bottom,
+        ]
+        .iter()
+        .any(|n| n.abs() > 8)
+        {
             self.play.cancel(now);
             return Ok(());
         }
@@ -428,6 +453,7 @@ impl Game {
 }
 
 struct Ball {
+    cover: Option<Layer>,
     toy: Toy,
     start: Point,
     sign: i32,
@@ -454,6 +480,7 @@ impl Ball {
         }
         .min(205);
         (distance > 50).then_some(Self {
+            cover: None,
             toy,
             start,
             sign,
@@ -494,13 +521,57 @@ impl Ball {
     }
 
     fn tick(
-        &self,
+        &mut self,
         a: &mut Animal,
         f: &mut Frame,
         layer: &mut Layer,
         t: f64,
         dt: f64,
     ) -> io::Result<Step> {
+        // The mask belongs to this game. Dropping the game also restores the icon
+        // on cancellation, timeout, shutdown, or a failed animation frame.
+        if t >= 0.4 && self.cover.is_none() && desktop_icons::exposed(self.toy.center) {
+            let size = self.toy.side + 4;
+            let pos = (self.toy.center.0 - size / 2, self.toy.center.1 - size / 2);
+            let mut mask = Layer::new(pos)?;
+            unsafe {
+                let style = GetWindowLongPtrW(mask.hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(mask.hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT as isize);
+            }
+            if std::env::var_os("POKELIFE_DESKTOP").is_some() {
+                // Wine paints a different desktop. Leave a little return marker
+                // over the Finder icon without reading the user's wallpaper.
+                mask.draw_overlay((size, size), pos, |dc| unsafe {
+                    let paint = paint::Paint::new(dc);
+                    paint.round(paint::rect(0, 0, size, size), 8, 0x234338);
+                    paint.round(paint::rect(2, 2, size - 4, size - 4), 6, 0xf6f1d9);
+                    let k = (size / 16).max(1);
+                    paint.icon(
+                        icons::Icon::Star,
+                        size / 2 - 5 * k,
+                        size / 2 - 5 * k,
+                        k,
+                        0x234338,
+                    );
+                })?;
+            } else {
+                mask.wallpaper(pos, size)?;
+            }
+            unsafe {
+                checked(
+                    SetWindowPos(
+                        mask.hwnd,
+                        layer.hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    ) != 0,
+                )?;
+            }
+            self.cover = Some(mask);
+        }
         let s = self.sign;
         let face = if s == 1 { 2 } else { 6 };
         let held = (self.start.0 - s * 27, self.start.1 - 24);
@@ -568,7 +639,9 @@ impl Ball {
                 a.direction = 8 - face;
             }
             round = 1. - u;
-            opacity = ((1. - u) * 4.).min(1.);
+            if self.cover.is_none() {
+                opacity = ((1. - u) * 4.).min(1.);
+            }
             let mut p = blend((end.0 + s * 27, end.1 - 24), self.toy.center, u);
             p.1 -= (44. * (u * std::f64::consts::PI).sin()) as i32;
             p
@@ -587,8 +660,69 @@ impl Ball {
     }
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum Style {
+    Step,
+    Coil,
+    Fly,
+}
+
+impl Style {
+    fn species(dex: Option<u16>) -> Self {
+        // Locomotion, not elemental type. For example, Doduo runs and Magnemite floats.
+        match dex {
+            Some(
+                6
+                | 12
+                | 15..=18
+                | 21..=22
+                | 41..=42
+                | 49
+                | 81..=83
+                | 92..=94
+                | 109..=110
+                | 123
+                | 137
+                | 142
+                | 144..=146
+                | 149..=151,
+            ) => Self::Fly,
+            Some(
+                10..=11
+                | 13..=14
+                | 23..=24
+                | 50..=51
+                | 69..=73
+                | 86..=91
+                | 95
+                | 100..=101
+                | 116..=121
+                | 129..=132
+                | 138
+                | 140
+                | 147..=148,
+            ) => Self::Coil,
+            _ => Self::Step,
+        }
+    }
+}
+impl App {
+    pub(super) fn climb_style(&self, id: u64, now: Instant) -> Style {
+        if self.session.is_imitating(id, now) {
+            return Style::Step;
+        }
+        let key = &self.session.world.pet(id).unwrap().species;
+        if key == DITTO {
+            return Style::Coil;
+        }
+        Style::species(self.session.content.species.get(key).and_then(|s| s.dex))
+    }
+}
+
 struct Climb {
     window: usize,
+    bottom: i32,
+    style: Style,
     offset: i32,
     top: Point,
     base: Point,
@@ -610,7 +744,8 @@ impl Climb {
             .iter()
             .filter(|e| {
                 e.y >= r.top + 12
-                    && e.y <= r.bottom - 105
+                    && e.bottom.min(r.bottom) - e.y >= 60
+                    && e.bottom <= r.bottom + 32
                     && e.right.min(r.right) - e.left.max(r.left) >= 24
             })
             .collect();
@@ -619,10 +754,12 @@ impl Climb {
         }
         let e = valid[roll as usize % valid.len()];
         let x = (e.left.max(r.left) + e.right.min(r.right)) / 2;
-        let height = (r.bottom - e.y).min(if rope { 216 } else { 166 });
+        let height = e.bottom.min(r.bottom) - e.y;
         let fear = (50 + i32::from(sensitivity) / 2 - i32::from(courage) * 2 / 3).clamp(12, 84);
         Some(Self {
             window: e.window,
+            bottom: e.bottom,
+            style: Style::Step,
             offset: x - e.origin,
             top: (x, e.y),
             base: (x, e.y + height),
@@ -640,6 +777,7 @@ impl Climb {
         edges.iter().any(|e| {
             e.window == self.window
                 && e.y == self.top.1
+                && e.bottom == self.bottom
                 && e.origin + self.offset == self.top.0
                 && (e.left..=e.right).contains(&self.top.0)
         })
@@ -654,15 +792,25 @@ impl Climb {
         edges: &[explore::Ledge],
         now: Instant,
     ) -> io::Result<Step> {
+        let h = self.base.1 - self.top.1;
+        let (setup, speed) = match self.style {
+            Style::Step => (1.25, 65.),
+            Style::Coil => (1.25, 78.),
+            Style::Fly => (0.35, 155.),
+        };
+        let duration = (h as f64 / speed).clamp(0.85, 10.);
         if !self.supported(edges) && self.jump.is_none() {
-            if t < 1.25 {
+            if t < setup {
                 return Ok(Step::Stop);
             }
             self.jump = Some((t, a.foot));
             layer.show(false)?;
         }
         if let Some((start, from)) = self.jump {
-            let u = ((t - start) / 0.86).clamp(0., 1.);
+            let fall = ((self.base.1 - from.1).max(0) as f64 / 330.)
+                .sqrt()
+                .max(0.86);
+            let u = ((t - start) / fall).clamp(0., 1.);
             f.pose = Pose::Hop;
             f.message = "还是下面好";
             if u > 0.42 && unsafe { IsWindowVisible(layer.hwnd) } != 0 {
@@ -686,8 +834,7 @@ impl Climb {
             }
             return Ok(Step::Continue);
         }
-        let h = self.base.1 - self.top.1;
-        let progress = ((t - 1.25) / (h as f64 / 57.)).clamp(0., 1.);
+        let progress = ((t - setup) / duration).clamp(0., 1.);
         let u = if self.shy {
             progress.min(0.68)
         } else {
@@ -698,8 +845,10 @@ impl Climb {
         } else {
             0
         };
-        if t < 1.25 {
-            f.message = if self.rope {
+        if t < setup {
+            f.message = if self.style == Style::Fly {
+                "准备起飞"
+            } else if self.rope {
                 "挂好绳钩"
             } else {
                 "架好小梯子"
@@ -711,7 +860,7 @@ impl Climb {
             f.pose = Pose::Idle;
             a.direction = 0;
             a.foot.0 = self.base.0 + (3. * (t * 37.).sin()) as i32;
-            if t > 1.25 + 0.68 * h as f64 / 57. + 0.95 {
+            if t > setup + 0.68 * duration + 0.95 {
                 self.jump = Some((t, a.foot));
             }
         } else if progress < 1. {
@@ -727,23 +876,56 @@ impl Climb {
                 self.base.1 - (u * h as f64).round() as i32,
             );
             f.bob = -(3. * (u * h as f64 * std::f64::consts::PI / 16.).sin().abs()) as i32;
+            let arc = (u * std::f64::consts::PI).sin();
+            match self.style {
+                Style::Fly => {
+                    f.message = "飞上去喽";
+                    f.pose = Pose::Hop;
+                    a.foot = blend(self.base, self.top, u);
+                    a.foot.0 += ((self.landing.0 - self.base.0) as f64 * 0.75 * arc) as i32;
+                    f.bob = (5. * (t * 14.).sin() * arc) as i32;
+                }
+                Style::Coil => {
+                    f.message = "贴紧，往上挪";
+                    let wave = u * h as f64 * std::f64::consts::TAU / 42.;
+                    a.foot.0 += (6. * wave.sin() * arc) as i32;
+                    f.bob = (6. * wave.sin() * arc) as i32;
+                    f.pose = if wave.cos() > 0. {
+                        Pose::Groom
+                    } else {
+                        Pose::Hop
+                    };
+                }
+                Style::Step => {}
+            }
         } else {
             a.foot = self.top;
             a.direction = 0;
             f.pose = Pose::Idle;
-            f.message = "爬上来啦";
-            if t > 1.25 + h as f64 / 57. + 1.05 {
+            f.message = if self.style == Style::Fly {
+                "降落啦"
+            } else {
+                "爬上来啦"
+            };
+            if t > setup + duration + 1.05 {
                 a.explorer.perch(self.window, self.offset, now);
-                return Ok(Step::Finish(if self.rope {
+                return Ok(Step::Finish(if self.style == Style::Fly {
+                    "flight_game"
+                } else if self.style == Style::Coil {
+                    "coil_game"
+                } else if self.rope {
                     "rope_game"
                 } else {
                     "ladder_game"
                 }));
             }
         }
+        if self.style == Style::Fly {
+            return Ok(Step::Continue);
+        }
         let extend = (t / 1.1).clamp(0., 1.);
         let exposed = if progress == 1. && !self.shy {
-            (1. - (t - 1.25 - h as f64 / 57.)).clamp(0., 1.)
+            (1. - (t - setup - duration)).clamp(0., 1.)
         } else {
             extend
         };

@@ -15,11 +15,17 @@ use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHG
 
 pub(super) const SIDE: i32 = 32;
 pub(super) struct Toy {
+    pub side: i32,
     pub center: (i32, i32),
     pub pixels: Vec<u8>,
 }
 
 pub(super) fn exposed((x, y): (i32, i32)) -> bool {
+    if let Some(windows) = explore::mac_windows() {
+        return !windows
+            .iter()
+            .any(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+    }
     unsafe {
         let h = WindowFromPoint(POINT { x, y });
         !h.is_null() && class(h, "SysListView32") && class(GetParent(h), "SHELLDLL_DefView")
@@ -40,6 +46,42 @@ impl Drop for Apartment {
     fn drop(&mut self) {
         unsafe { CoUninitialize() }
     }
+}
+
+pub(super) fn request(bounds: RECT, seed: u64, manual: bool) -> Option<Toy> {
+    let Some(dir) = std::env::var_os("POKELIFE_DESKTOP").map(PathBuf::from) else {
+        return pick(bounds, seed);
+    };
+    let raw = format!(
+        "{seed} {} {} {} {} {}",
+        manual as u8, bounds.left, bounds.right, bounds.top, bounds.bottom
+    );
+    let pending = dir.join("pending");
+    std::fs::write(&pending, raw).ok()?;
+    std::fs::rename(pending, dir.join("request")).ok()?;
+    let file = dir.join(format!("reply-{seed}"));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(if manual { 18 } else { 2 }) {
+        if let Ok(data) = std::fs::read(&file) {
+            let _ = std::fs::remove_file(&file);
+            let pos = data.iter().position(|&b| b == b'\n')?;
+            let mut header = std::str::from_utf8(&data[..pos]).ok()?.split_whitespace();
+            let center = (header.next()?.parse().ok()?, header.next()?.parse().ok()?);
+            let side = header.next()?.parse().ok()?;
+            let pixels = data[pos + 1..].to_vec();
+            return (pixels.len() == 4096
+                && (16..=256).contains(&side)
+                && (bounds.left..bounds.right).contains(&center.0)
+                && (bounds.top..bounds.bottom).contains(&center.1))
+            .then_some(Toy {
+                center,
+                side,
+                pixels,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    None
 }
 
 // Called on a worker STA. No COM pointers leave this thread.
@@ -119,10 +161,11 @@ pub(super) fn pick(bounds: RECT, seed: u64) -> Option<Toy> {
                 let data = crate::desktop::icon_pixels(info.hIcon, SIDE);
                 DestroyIcon(info.hIcon);
                 let pixels = data.ok()?;
-                pixels
-                    .chunks_exact(4)
-                    .any(|p| p[3] > 0)
-                    .then_some(Toy { center, pixels })
+                pixels.chunks_exact(4).any(|p| p[3] > 0).then_some(Toy {
+                    center,
+                    pixels,
+                    side: side.clamp(16, 256),
+                })
             })();
             CoTaskMemFree(Some(pidl.cast()));
             if candidate.is_some() {

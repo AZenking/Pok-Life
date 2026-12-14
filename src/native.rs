@@ -377,6 +377,7 @@ const LADDER_GAME: usize = 172;
 const ROPE_GAME: usize = 173;
 const FREE_PLAY: usize = 174;
 const STOP_GAME: usize = 175;
+const WAKE: usize = 176;
 
 struct Panel {
     window: Window,
@@ -798,6 +799,8 @@ impl Animal {
 
 struct Gesture {
     id: u64,
+    pressed: Instant,
+    start: (i32, i32),
     last: i32,
     direction: i32,
     turns: u8,
@@ -1409,6 +1412,12 @@ impl App {
                 }
             }
             SLEEP => self.start_care(Care::Sleep)?,
+            WAKE => {
+                let id = self.selection()?;
+                self.session.change(|w, _| w.wake(id))?;
+                self.session.notice = "醒来啦！".into();
+                self.shortcuts = None;
+            }
             TOY => self.start_care(Care::Toy)?,
             CLEAN => {
                 if let Some(id) = self.session.world.mess.first().copied() {
@@ -1760,6 +1769,9 @@ impl App {
                 }
                 let animal = self.animals.get_mut(&id).unwrap();
                 animal.feedback = Instant::now() + Duration::from_millis(400);
+                unsafe {
+                    SetCapture(window);
+                }
                 if self.moving {
                     let (x, y) = cursor_position();
                     self.drag = Some(Drag {
@@ -1768,12 +1780,11 @@ impl App {
                         offset: (animal.foot.0 - x, animal.foot.1 - y),
                     });
                     self.gesture = None;
-                    unsafe {
-                        SetCapture(window);
-                    }
                 } else {
                     self.gesture = Some(Gesture {
                         id,
+                        pressed: Instant::now(),
+                        start: cursor_position(),
                         last: detail as i16 as i32,
                         direction: 0,
                         turns: 0,
@@ -1788,6 +1799,9 @@ impl App {
                 if let Some(g) = self.gesture.as_mut().filter(|g| g.id == id && !g.sent) {
                     if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } >= 0 {
                         self.gesture = None;
+                        unsafe {
+                            ReleaseCapture();
+                        }
                         return Ok(());
                     }
                     let x = detail as i16 as i32;
@@ -1812,7 +1826,11 @@ impl App {
                 }
             }
             WM_LBUTTONUP => {
-                self.gesture = None;
+                if self.gesture.take().is_some() {
+                    unsafe {
+                        ReleaseCapture();
+                    }
+                }
                 if self.drag.as_ref().is_some_and(|d| d.id == id) {
                     self.finish_drag(false)?;
                 }
@@ -1828,6 +1846,29 @@ impl App {
         Ok(())
     }
 
+    fn hold_to_drag(&mut self, now: Instant) {
+        let Some(g) = &self.gesture else { return };
+        if g.sent
+            || g.turns != 0
+            || now.saturating_duration_since(g.pressed) < Duration::from_millis(300)
+        {
+            return;
+        }
+        let Some(a) = self
+            .animals
+            .get(&g.id)
+            .filter(|a| a.visible && !a.away && a.journey_started.is_none())
+        else {
+            return;
+        };
+        self.drag = Some(Drag {
+            id: g.id,
+            before: a.foot,
+            offset: (a.foot.0 - g.start.0, a.foot.1 - g.start.1),
+        });
+        self.gesture = None;
+    }
+
     fn finish_drag(&mut self, cancel: bool) -> io::Result<()> {
         self.moving = false;
         let Some(drag) = self.drag.take() else {
@@ -1839,7 +1880,13 @@ impl App {
         if let Some(animal) = self.animals.get_mut(&drag.id) {
             if cancel {
                 animal.foot = drag.before;
+                return Ok(());
             }
+            let (x, y) = cursor_position();
+            animal.foot = constrain(
+                (x + drag.offset.0, y + drag.offset.1),
+                work_area((x, y)).work,
+            );
             animal.home = animal.foot.0;
             animal.target = None;
             animal.explorer.drop_pet();
@@ -2439,6 +2486,12 @@ impl App {
             ),
             (HIDE, "隐藏"),
         ];
+        if self.climb_style(id, now) == play::Style::Fly {
+            items.retain(|(cmd, _)| *cmd != ROPE_GAME);
+            if let Some(item) = items.iter_mut().find(|(cmd, _)| *cmd == LADDER_GAME) {
+                item.1 = "飞上窗沿";
+            }
+        }
         if self.play.engaged(id) {
             items.insert(1, (STOP_GAME, "收起玩具"));
         }
@@ -2481,6 +2534,27 @@ impl App {
                     ),
                 );
             }
+        }
+        if self
+            .session
+            .world
+            .pet(id)
+            .is_ok_and(|p| p.activity == Activity::Sleep)
+        {
+            items.retain(|(cmd, _)| {
+                matches!(
+                    *cmd,
+                    0 | STATUS
+                        | MOVE
+                        | CLEAN
+                        | HIDE
+                        | IMITATE_EEVEE
+                        | RESTORE_FORM
+                        | SWITCH_STEPS
+                        | FREE_PLAY
+                )
+            });
+            items.insert(0, (WAKE, "唤醒"));
         }
         items
     }
@@ -3471,7 +3545,7 @@ impl App {
                 pose = f.pose;
             }
             let dragging = self.drag.as_ref().filter(|d| d.id == pet.id);
-            if dragging.is_some()
+            if (dragging.is_some() && pet.activity != Activity::Sleep)
                 || (self.shortcuts.as_ref().is_some_and(|h| h.pet == pet.id)
                     && matches!(pose, Pose::Walk | Pose::Hop))
             {
@@ -3819,8 +3893,25 @@ impl App {
                 unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) } < 0,
             )?;
         }
-        if self.moving && unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) } < 0 {
+        if (self.moving || self.drag.is_some() || self.gesture.is_some())
+            && unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) } < 0
+        {
+            if self.gesture.take().is_some() {
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
             self.finish_drag(true)?;
+        }
+        if self.gesture.is_some() {
+            if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0 {
+                self.hold_to_drag(now);
+            } else {
+                self.gesture = None;
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
         }
         if let Some(drag) = &self.drag {
             if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } >= 0 {
@@ -4819,7 +4910,11 @@ mod tests {
         assert_eq!(app.animals[&ditto].appearance, DITTO);
         assert_eq!(app.session.world.pet(ditto).unwrap().name, "小百");
         assert_eq!(app.session.world.quantity("berry"), 2);
-        assert_eq!(app.pet_menu_items(ditto, Instant::now())[1].0, 0);
+        let menu = app.pet_menu_items(ditto, Instant::now());
+        assert!(menu
+            .iter()
+            .any(|(cmd, label)| *cmd == 0 && label.contains("缺少")));
+        assert!(menu.iter().any(|(cmd, _)| *cmd == WAKE));
         app.command(SETTINGS)?;
         app.session.notice = "一条新的操作提示。".into();
         app.update_panel(Instant::now());
@@ -4994,6 +5089,7 @@ pub(crate) fn run(root: &Path, smoke: Option<(Smoke, u64)>) -> io::Result<()> {
                             })
                 });
         let pointer_active = app.play.active()
+            || app.gesture.is_some()
             || app.drag.is_some()
             || app.moving
             || app.effect.is_some()

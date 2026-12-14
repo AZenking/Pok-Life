@@ -19,6 +19,7 @@ pub(super) struct Ledge {
     pub(super) left: i32,
     pub(super) right: i32,
     pub(super) y: i32,
+    pub(super) bottom: i32,
 }
 
 #[derive(Default)]
@@ -62,39 +63,75 @@ unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> BOOL {
     {
         return 1;
     }
-    if ex & WS_EX_TOOLWINDOW == 0
-        && name != super::CONTROL_CLASS
-        && !name.contains("TrayWnd")
-        && rect.bottom - rect.top >= 60
-        && rect.right - rect.left >= 110
-    {
-        // EnumDesktopWindows returns topmost first. Remove spans covered by higher windows.
-        let mut spans = vec![(rect.left, rect.right)];
-        for cover in &scene.covers {
-            if cover.top <= rect.top && cover.bottom > rect.top {
-                spans = spans
-                    .into_iter()
-                    .flat_map(|(l, r)| [(l, r.min(cover.left)), (l.max(cover.right), r)])
-                    .filter(|(l, r)| r - l >= 60)
-                    .collect();
+    let usable =
+        ex & WS_EX_TOOLWINDOW == 0 && name != super::CONTROL_CLASS && !name.contains("TrayWnd");
+    scene.add(if usable { window as usize } else { 0 }, rect);
+    1
+}
+
+impl Scene {
+    fn add(&mut self, window: usize, rect: RECT) {
+        if window != 0 && rect.bottom - rect.top >= 60 && rect.right - rect.left >= 110 {
+            // EnumDesktopWindows returns topmost first. Remove spans covered by higher windows.
+            let mut spans = vec![(rect.left, rect.right)];
+            for cover in &self.covers {
+                if cover.top <= rect.top && cover.bottom > rect.top {
+                    spans = spans
+                        .into_iter()
+                        .flat_map(|(l, r)| [(l, r.min(cover.left)), (l.max(cover.right), r)])
+                        .filter(|(l, r)| r - l >= 60)
+                        .collect();
+                }
+            }
+            for (left, right) in spans {
+                self.ledges.push(Ledge {
+                    window,
+                    origin: rect.left,
+                    left: left + 24,
+                    right: right - 24,
+                    y: rect.top,
+                    bottom: rect.bottom,
+                });
             }
         }
-        for (left, right) in spans {
-            scene.ledges.push(Ledge {
-                window: window as usize,
-                origin: rect.left,
-                left: left + 24,
-                right: right - 24,
-                y: rect.top,
-            });
-        }
+        self.covers.push(rect);
     }
-    scene.covers.push(rect);
-    1
+}
+
+pub(super) fn mac_windows() -> Option<Vec<(usize, RECT)>> {
+    let path = std::path::PathBuf::from(std::env::var_os("POKELIFE_DESKTOP")?).join("windows");
+    let data = std::fs::read_to_string(path).ok()?;
+    Some(
+        data.lines()
+            .filter_map(|line| {
+                let mut cols = line.split_whitespace();
+                let id = cols.next()?.parse().ok()?;
+                let mut next = || {
+                    cols.next()?
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|x| (-100000..=100000).contains(x))
+                };
+                let rect = RECT {
+                    left: next()?,
+                    top: next()?,
+                    right: next()?,
+                    bottom: next()?,
+                };
+                (rect.left < rect.right && rect.top < rect.bottom).then_some((id, rect))
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn visible_edges() -> Vec<Ledge> {
     let mut scene = Scene::default();
+    if let Some(windows) = mac_windows() {
+        for (id, rect) in windows {
+            scene.add(id, rect);
+        }
+        return scene.ledges;
+    }
     unsafe {
         EnumDesktopWindows(
             GetThreadDesktop(GetCurrentThreadId()),
@@ -657,6 +694,7 @@ mod tests {
             left: -700,
             right: -300,
             y: 300,
+            bottom: 630,
         };
         assert_eq!(moving_window(&[edge], &[edge]), None);
         let moved = moving_window(
@@ -807,6 +845,7 @@ mod tests {
             left: 100,
             right: 800,
             y: 120,
+            bottom: 700,
         };
         let mut moved = false;
         for tick in 1..900 {
@@ -860,6 +899,7 @@ mod tests {
                 left: 110,
                 right: 380,
                 y: 200,
+                bottom: 610,
             },
             Ledge {
                 window: 2,
@@ -867,6 +907,7 @@ mod tests {
                 left: 650,
                 right: 900,
                 y: 360,
+                bottom: 660,
             },
         ];
         let start = Instant::now();
