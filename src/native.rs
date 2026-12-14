@@ -4327,7 +4327,8 @@ mod tests {
             SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
         }
         app.inputs()?;
-        app.inputs()?; // Drain WM_CAPTURECHANGED posted by ReleaseCapture.
+        // Drain the WM_CAPTURECHANGED event raised by ReleaseCapture.
+        app.inputs()?;
         // Opening the profile must also load the portrait of an off-screen pet.
         app.images.clear();
         app.command(STATUS)?;
