@@ -1,6 +1,6 @@
 # PokéLife
 
-PokéLife 是在 **Windows 10/11 x64** 上本地运行的桌宠。伙伴会在桌面玩耍、结伴旅行，回来后留下手记和收藏。照顾记录、背包和存档保存在本机。
+PokéLife 主要运行于 **Windows 10/11 x64**，并提供 Apple Silicon Mac 试玩版（Windows 版通过 Wine 和 Rosetta 运行）。伙伴会在桌面玩耍、结伴旅行，回来后留下手记和收藏。照顾记录、背包和存档保存在本机。
 
 ## 先选对版本
 
@@ -9,18 +9,22 @@ PokéLife 是在 **Windows 10/11 x64** 上本地运行的桌宠。伙伴会在�
 | 使用方式 | 操作 |
 | --- | --- |
 | Windows 成品 `PokeLife-Windows.zip` | 整包解压，双击 `Play-PokeLife.cmd`。保留脚本旁的 `private_assets` |
+| GitHub Actions 构建包 | 打开 [Build and package 工作流](https://github.com/AZenking/Pok-Life/actions/workflows/build-and-package.yml)，下载最近一次成功运行中的 Windows 或 Apple Silicon Mac artifact；artifact 内含可分发 ZIP。构建 artifact 保留 30 天 |
+| GitHub Release 成品 | 从 [Releases](https://github.com/AZenking/Pok-Life/releases) 下载正式版本 ZIP。推送 `v*` 标签后，Actions 会自动构建并上传 Windows 和 Mac 包 |
 | GitHub 下载源码或 `git clone` | 在 Windows 安装 Rust 工具链和 Python 3.10+，双击项目根目录的 `Play-PokeLife.cmd`。首次运行自动解压素材，再编译启动 |
 | 自行打包 Windows 版 | 在源码根目录执行 `python tools/package_windows.py`，直接得到含 151 只素材的 `bin/PokeLife-Windows.zip` |
-| Mac 本地试玩版 | 解压 `PokeLife-macOS-<提交号>.zip`，将 `PokeLife.app` 放进个人「应用程序」目录。更新步骤见 [Mac 打包与安装](docs/macOS打包与安装.md) |
+| Mac Apple Silicon 试玩版 | 解压 `PokeLife-macOS-<提交号>.zip`，将 `PokeLife.app` 放进个人「应用程序」目录。需要 macOS 12+ 和 Rosetta。安装与更新见 [Mac 打包与安装](docs/macOS打包与安装.md) |
 | 已有早期版本 | 更新源码并重新编译。旧程序可能要求同时安装立体模型，无法单独识别 2D 素材 |
 
 仓库根目录的 `PokeLife_开发准备包.zip`、`Preview-Eevee.cmd` 和 `tools/prepare_eevee.py` 属于早期预研或单角色测试。请使用当前源码根目录的启动脚本。
 
-### 在 Mac 上打包和更新
+### 获取 Mac 试玩版
 
-Mac 试玩版用 Wine 运行 Windows x64 桌宠，Apple 芯片的 Mac 还需 Rosetta。用 Rust 交叉编译后，把程序、Wine 和仓库自带的 151 只素材装入同一个 `.app`。直接在 macOS 上运行默认的 `cargo build` 只会得到命令行入口。
+Mac 包由 GitHub Actions 的 Apple Silicon runner 构建。它将 Windows x64 桌宠、Wine、启动器、应用图标和仓库自带的 151 只素材放进同一个 `.app`。Mac 上运行时需要 Rosetta；直接在 macOS 上运行默认的 `cargo build` 只会得到命令行入口。
 
-完整流程见 [Mac 打包与安装](docs/macOS打包与安装.md)，包括中文字体、旧存档备份、安装后验收和快捷菜单排查。只需解压素材到源码目录时，可运行 `python3 tools/package_pixels.py --install`。
+日常构建会在 Actions 运行页提供 Windows 和 Mac 两个可下载 artifact，保留 30 天。创建并推送 `v` 开头的版本标签后，工作流还会把两种 ZIP 发布到 GitHub Releases，供团队长期下载。Mac 安装步骤、首次打开提示、更新和存档备份方式见 [Mac 打包与安装](docs/macOS打包与安装.md)。
+
+需要在本机重建 Mac 包时，必须使用 Apple 芯片 Mac、Swift/Xcode Command Line Tools、Rust、Python 3.10+，以及固定版本的 Wine 和 LLVM-MinGW。完整命令见 [Mac 打包与安装](docs/macOS打包与安装.md)。只需解压素材到源码目录时，可运行 `python3 tools/package_pixels.py --install`。
 
 ### 素材安装与排查
 
