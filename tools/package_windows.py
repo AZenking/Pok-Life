@@ -3,11 +3,12 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from package_pixels import write_pixels
+from package_pixels import bundled_archive, write_pixels
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,7 +37,10 @@ def main():
     output.parent.mkdir(exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as tmp:
         archive = Path(tmp) / output.name
-        with ZipFile(archive, "w", compression=ZIP_DEFLATED) as bundle:
+        # Reuse the repository archive verbatim, without a local extraction or re-encode.
+        if not args.with_pixels:
+            shutil.copyfile(bundled_archive(), archive)
+        with ZipFile(archive, "w" if args.with_pixels else "a", compression=ZIP_DEFLATED) as bundle:
             bundle.write(exe, "bin/pokelife.exe")
             for name in ["Play-PokeLife.cmd", "README.md", "docs/主题.md", "docs/资源包.md",
                          "docs/蓝图实现进度.md", "data/routes.json"]:

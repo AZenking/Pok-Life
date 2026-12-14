@@ -4,28 +4,30 @@ PokéLife 是在 **Windows 10/11 x64** 上本地运行的桌宠。伙伴会在�
 
 ## 先选对版本
 
-**从 GitHub 下载源码不会带上 151 只的立绘和动作。** `private_assets/` 是本地素材目录，Git 会忽略它。桌宠启动时只读取本地文件，不会联网补齐。没装素材时，御三家等会显示内置代用外观。
+**当前 `main` 随源码提供初代 151 只的 [2D 素材包](assets/PokeLife-Assets-2D-151.zip)**，约 25 MB，解压约 1 GB。包含八向像素动作、图鉴和领养立绘、角色清单与署名。无需另找素材索引或安装 3D 工具。游戏运行时不联网下载素材。
 
-| 拿到的文件 | 包含什么 | 怎么用 |
-| --- | --- | --- |
-| GitHub 的 Code → Download ZIP 或 `git clone` | 源码和工具 | 按下方说明准备素材，再从源码运行 |
-| `PokeLife-Windows.zip` | 当前程序和内置代用外观 | 完整解压，可另装 2D 素材 |
-| `PokeLife-Assets-2D-151.zip` | 个人生成的 151 只立绘、八向动作和来源记录 | 把包内的 `private_assets` 放到启动脚本旁边 |
-| `PokeLife-Windows-2D-151.zip` | 个人生成的 Windows 程序和上述 2D 素材 | 完整解压，双击 `Play-PokeLife.cmd` |
+| 使用方式 | 操作 |
+| --- | --- |
+| Windows 成品 `PokeLife-Windows.zip` | 整包解压，双击 `Play-PokeLife.cmd`。保留脚本旁的 `private_assets` |
+| GitHub 下载源码或 `git clone` | 在 Windows 安装 Rust 工具链和 Python 3.10+，双击项目根目录的 `Play-PokeLife.cmd`。首次运行自动解压素材，再编译启动 |
+| 自行打包 Windows 版 | 在源码根目录执行 `python tools/package_windows.py`，直接得到含 151 只素材的 `bin/PokeLife-Windows.zip` |
+| 已有早期版本 | 更新源码并重新编译。旧程序可能要求同时安装立体模型，无法单独识别 2D 素材 |
 
-后两个文件由下面的脚本在本地生成，不随仓库提供。仓库根目录的 `PokeLife_开发准备包.zip`、`Preview-Eevee.cmd` 和 `tools/prepare_eevee.py` 属于早期预研或单角色测试，不能用来安装当前的 151 只素材。
+仓库根目录的 `PokeLife_开发准备包.zip`、`Preview-Eevee.cmd` 和 `tools/prepare_eevee.py` 属于早期预研或单角色测试。请使用当前源码根目录的启动脚本。
 
 ### 在 Mac 上下载或自行打包
 
 当前仓库没有原生 macOS 桌宠。`src/main.rs` 只在 Windows 上编译桌面窗口和 `--play` 入口。macOS 上编译成功、运行测试或生成素材，都不会得到桌宠窗口。若自行移植了 `.app`，需要在移植版中实现界面和素材加载，并把 `private_assets/hd` 放到移植版实际读取的位置。
 
-Mac 可以用 Python 3.10+ 在源码根目录检查已经解压的素材。要体验本仓库的桌面交互，请在 Windows 环境运行。
+Mac 上可以在源码根目录运行以下命令，解压并校验 151 只素材，供移植版使用。要体验本仓库的桌面交互，请在 Windows 环境运行。
 
 ```sh
-python3 tools/package_pixels.py --check
+python3 tools/package_pixels.py --install
 ```
 
-### 安装已有的 2D 素材
+### 素材安装与排查
+
+`--install` 会校验仓库内压缩包的 SHA-256 和解压后的文件。已有 `private_assets/hd` 时只检查，不覆盖。若旧目录不完整，先将它移到其他位置备份，再运行安装命令。也可以手动安装。
 
 退出桌宠，解压素材包，将 `private_assets` 放在项目或程序的根目录，避免多套一层压缩包名。以杰尼龟为例，目录应如下。
 
@@ -44,9 +46,9 @@ private_assets/hd/squirtle/
 
 重新启动即可沿用原存档。Windows 依次查找当前工作目录、可执行文件所在目录、其上一级目录中的 `private_assets`，使用第一个存在的目录。若仍是代用外观，请检查是否有空目录挡住了正确的素材。`POKELIFE_DATA_DIR` 只指定存档等个人数据的位置。
 
-### 从本地原始素材生成 2D 版
+### 可选的素材重建
 
-如果手头只有 GitHub 源码，还需要另行准备自己有权使用的 `素材索引.csv` 和对应原始文件。只有 CSV 无法生成图片。下面假设在源码根目录执行，索引所在目录保留了 `2D多动作-PNG` 和 `HOME-3D静态-PNG` 两个子目录。按实际位置修改索引路径。Mac 上将 `python` 换成 `python3`。
+仅在需要自己重新制作整套 2D 素材时，才需另行准备自己有权使用的 `素材索引.csv` 和对应原始文件。只有 CSV 无法生成图片。下面假设在源码根目录执行，索引所在目录保留了 `2D多动作-PNG` 和 `HOME-3D静态-PNG` 两个子目录。按实际位置修改索引路径。Mac 上将 `python` 换成 `python3`。
 
 ```sh
 python -m pip install numpy pillow
@@ -59,10 +61,11 @@ python tools/package_pixels.py
 
 ### 在 Windows 从源码启动
 
-安装 Rust 工具链后在源码根目录运行。`Play-PokeLife.cmd` 优先启动已有的 `bin/pokelife.exe`，拉取新代码后可用下列命令确保运行当前源码。
+安装 Rust 工具链和 Python 3.10+ 后在源码根目录运行。`Play-PokeLife.cmd` 优先启动已有的 `bin/pokelife.exe`，拉取新代码后可用下列命令确保运行当前源码。
 
 ```powershell
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'pokelife-build'
+python tools/package_pixels.py --install
 cargo run --release --locked -- --play
 ```
 
@@ -124,7 +127,7 @@ cargo run --release --locked -- --play
 
 ## 可选的立体动作与完整素材库
 
-在项目根目录运行下列命令可从本地索引生成初代 151 个物种的动画和立绘。生成阶段需要支持 OpenGL 3.3 的显卡。桌宠启动后只读生成好的帧，无需 Python。素材和存档互相独立，生成目录 `private_assets/hd` 约占 6.3 GB，不随 Git 或公共压缩包分发。
+在项目根目录运行下列命令可从本地索引生成初代 151 个物种的动画和立绘。生成阶段需要支持 OpenGL 3.3 的显卡。桌宠启动后只读生成好的帧，无需 Python。素材和存档互相独立，含立体模型动作的完整目录约占 6.3 GB，仓库和默认程序包仅提供其中的 2D 动作和立绘。
 
 ```powershell
 python -m pip install numpy scipy pillow opencv-python-headless moderngl glcontext
@@ -138,6 +141,10 @@ python tools/bake_hd.py ".\宝可梦高清素材\素材索引.csv" private_asset
 - 立体版主要使用 GLB 骨骼模型。杰尼龟和卡咪龟使用高清动图的脸部贴图与补建的八向骨架，另有 47 个物种保留动态 WebP 和左右镜像。耿鬼正面待机也使用动态 WebP。生成脚本在 `tools/bake_hd.py`、`tools/turtle_rig.py`。
 - 桌面移动按经过的时间计算速度和加减速。远处的窗沿会先走近再起跳，移动目标和暂停恢复均有单步距离上限。
 - 完整生成后可用 `cargo test --locked --release all_hd_assets -- --ignored` 检查所有物种的立绘和动作解码。
+
+### 素材来源
+
+八向动作来自 [SpriteCollab](https://github.com/PMDCollab/SpriteCollab)，立绘来自 [PokeAPI sprites](https://github.com/PokeAPI/sprites) 的 HOME 图。每只的 `pixel/source.json` 保留原始动作来源、作者记录和动作映射，`asset.json` 的 `card` 字段记录立绘来源。素材权利归相应权利人所有。仓库未附带原始模型、素材缓存或玩家存档。
 
 ## 备份和资源包
 
@@ -165,10 +172,10 @@ cargo build --release --locked
 & (Join-Path $env:CARGO_TARGET_DIR 'release/pokelife-probe.exe') --play
 ```
 
-打包命令会重新编译当前源码。两种产物分别写入 `bin` 目录，互不覆盖。两者都不含存档。带素材版本仅供个人使用，请勿将个人素材或存档提交到仓库。
+打包命令会重新编译当前源码。两种产物分别写入 `bin` 目录，互不覆盖。两者都不含存档。默认使用仓库中已校验的 2D 包，缺失或损坏时会停止。可选参数 `--with-pixels` 改用本机生成的整套 2D 素材。
 
 ```powershell
-# 默认包 PokeLife-Windows.zip
+# 默认包 PokeLife-Windows.zip，直接包含仓库提供的 151 只素材
 python tools/package_windows.py
 
 # 含本机素材的 PokeLife-Windows-2D-151.zip，缺素材时会停止

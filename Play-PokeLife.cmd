@@ -6,6 +6,10 @@ if not exist "bin\pokelife.exe" goto source
 goto done
 
 :source
+if exist "private_assets\hd" goto run
+python tools\package_pixels.py --install
+if errorlevel 1 goto done
+:run
 cargo run --quiet --release --locked -- --play
 
 :done

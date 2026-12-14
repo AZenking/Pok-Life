@@ -1,5 +1,6 @@
-"""Check or export a personal 151-species library, independently of the Windows build."""
+"""Install, check or export a 151-species library independently of the Windows build."""
 import argparse
+import hashlib
 import json
 import struct
 from pathlib import Path
@@ -9,6 +10,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from gen1_data import species_table
 
 ROOT = Path(__file__).resolve().parents[1]
+BUNDLED = ROOT / "assets" / "PokeLife-Assets-2D-151.zip"
+BUNDLED_SHA256 = "808f87ee1d010d5a8ecc71945cda1ac40d5174c32dcb914917469cb585becfda"
 CLIPS = ("idle", "walk", "run", "hop", "sleep", "eat", "wake", "groom")
 
 
@@ -53,13 +56,51 @@ def check_pixels(root):
 
 def write_pixels(bundle, root):
     for path in check_pixels(root):
-        bundle.write(path, path.relative_to(root).as_posix())
+        name = path.relative_to(root).as_posix()
+        if path.name != "asset.json":
+            bundle.write(path, name)
+            continue
+        # A mixed library also records the 3D model revision. Do not claim
+        # to include those models when exporting just the 2D animation set.
+        info = json.loads(path.read_bytes())
+        steps = json.loads((path.parent / "pixel/source.json").read_bytes())
+        species = info["species"]
+        species["source"] = "本地八向像素 · " + species["name"]
+        manifest = dict(species=species, source=steps["source"], card=info.get("card"))
+        bundle.writestr(name, json.dumps(manifest, ensure_ascii=False).encode("utf-8"))
+
+
+def bundled_archive():
+    if not BUNDLED.is_file() or hashlib.sha256(BUNDLED.read_bytes()).hexdigest() != BUNDLED_SHA256:
+        raise SystemExit(f"Missing or damaged {BUNDLED}. Restore the archive from Git.")
+    return BUNDLED
+
+
+def install_pixels():
+    target = ROOT / "private_assets" / "hd"
+    if target.exists():
+        print(f"Keeping existing library: {target}")
+        check_pixels(ROOT)
+        return
+    archive = bundled_archive()
+    target.parent.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=target.parent) as tmp:
+        with ZipFile(archive) as bundle:
+            bundle.extractall(tmp)
+        check_pixels(Path(tmp))
+        (Path(tmp) / "private_assets" / "hd").rename(target)
+    print(f"Installed {target}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="check the library without exporting")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--install", action="store_true", help="install the bundled library if absent")
+    mode.add_argument("--check", action="store_true", help="check the library without exporting")
     args = parser.parse_args()
+    if args.install:
+        install_pixels()
+        return
     if args.check:
         check_pixels(ROOT)
         return
